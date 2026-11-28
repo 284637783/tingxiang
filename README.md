@@ -83,15 +83,19 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| [`听享-v1.9.0.apk`](releases) | ≈ 18.3 MB | 已签名的正式版 APK，手机上直接点开安装 |
-| `Mate70离线听书-安卓版-源码包.zip` | ≈ 1.4 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
-| `Mate70离线听书-源码包.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开 |
+| [`tingxiang-v1.9.0.apk`](releases) | ≈ 18.3 MB | 已签名的正式版 APK，手机上直接点开安装 |
+| `tingxiang-android-source-v1.9.0.zip` | ≈ 1.5 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
+| `tingxiang-harmonyos-source-v1.9.0.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开 |
 
 两个源码包就是本仓库对应目录的完整拷贝，**不依赖本仓库也能独立打开编译**。
 
+> 文件名是纯 ASCII：GitHub 的 Release 资产名会**自动剥掉非 ASCII 字符**，
+> 所以中文文件名传上去会变成 `-v1.9.0.apk` 这种残缺名字 —— 这里干脆直接用英文名，省得下载时踩坑。
+> 应用本身在桌面上的名字仍然是「听享」。
+
 ### Android / APK 版（推荐给 HarmonyOS 4.x）
 
-1. 到本仓库的 **[Releases](releases)** 页面下载 `听享-v1.9.0.apk`；
+1. 到本仓库的 **[Releases](releases)** 页面下载 `tingxiang-v1.9.0.apk`；
 2. 把 APK 传到手机（微信文件传输助手 / 数据线 / U 盘都行）；
 3. 在「文件管理」里点这个 APK；
 4. 首次安装会提示「未知来源应用」，按提示允许**文件管理**（或你使用的浏览器）安装；
@@ -100,7 +104,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 用 adb 的话（需要先装 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)）：
 
 ```powershell
-.\adb.exe install -r "听享-v1.9.0.apk"
+.\adb.exe install -r "tingxiang-v1.9.0.apk"
 ```
 
 **直接覆盖安装即可升级**，签名密钥没有变，手机上已有的数据和设置都会保留。

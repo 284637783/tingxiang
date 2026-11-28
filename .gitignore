@@ -18,6 +18,9 @@ android-toolchain/
 *.zip
 !android/app/src/main/res/**/*.zip
 
+# ---- 其他项目的临时工作目录（与本仓库无关）----
+bishan_work/
+
 # ---- 系统垃圾 ----
 .DS_Store
 Thumbs.db

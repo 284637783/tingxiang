@@ -15,7 +15,9 @@
 
 ## 一、直接安装（推荐）
 
-1. 把 `听享-v1.9.0.apk` 传到手机（微信文件传输助手 / 数据线 / U 盘都行）。
+1. 把 `tingxiang-v1.9.0.apk` 传到手机（微信文件传输助手 / 数据线 / U 盘都行）。
+   > GitHub Release 里的资产名必须是纯 ASCII —— GitHub 会自动剥掉中文，
+   > 所以 APK 在 Releases 上叫 `tingxiang-v1.9.0.apk`（应用在桌面上仍然叫「听享」）。
 2. 在手机的「文件管理」里点这个 APK。
 3. 首次安装会提示「未知来源应用」，按提示允许**文件管理**（或你使用的浏览器）安装应用即可。
 4. 如果 HarmonyOS 提示「纯净模式」或「应用风险」，按提示选择「继续安装」。
@@ -45,7 +47,7 @@
 ```powershell
 # 在 platform-tools 目录下
 .\adb.exe devices
-.\adb.exe install -r "听享-v1.9.0.apk"
+.\adb.exe install -r "tingxiang-v1.9.0.apk"
 ```
 
 ---
