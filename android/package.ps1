@@ -1,0 +1,79 @@
+<#
+  Package deliverables.
+
+  Produces (in the workspace root):
+    offlinelisten-v1.9.0.apk        the signed release APK
+    Mate70OfflineListen-Android-source.zip   the Android source code
+
+  NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads .ps1 as ANSI
+  when there is no UTF-8 BOM, which corrupts non-ASCII literals.
+#>
+param(
+    [string]$OutDir = (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
+)
+
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$apkSrc = Join-Path $root 'app\build\outputs\apk\release\app-release.apk'
+$apkOut = Join-Path $OutDir 'offlinelisten-v1.9.0.apk'
+$zipOut = Join-Path $OutDir 'Mate70OfflineListen-Android-source.zip'
+
+if (-not (Test-Path $apkSrc)) {
+    throw "APK not found: $apkSrc`nRun build-apk.ps1 first."
+}
+
+Copy-Item -LiteralPath $apkSrc -Destination $apkOut -Force
+Write-Host ("APK  : {0} ({1} MB)" -f $apkOut, [math]::Round((Get-Item $apkOut).Length / 1MB, 2))
+
+if (Test-Path $zipOut) { Remove-Item -LiteralPath $zipOut -Force }
+
+$staging = Join-Path $env:TEMP ('offlinelisten-src-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $staging | Out-Null
+
+$include = @(
+    'settings.gradle.kts',
+    'build.gradle.kts',
+    'gradle.properties',
+    'build-apk.ps1',
+    'package.ps1',
+    'README.md',
+    'app'
+)
+
+foreach ($item in $include) {
+    $src = Join-Path $root $item
+    if (-not (Test-Path $src)) { continue }
+    Copy-Item -LiteralPath $src -Destination $staging -Recurse -Force
+}
+
+# Icon source art + generator, so the launcher icon can be regenerated later
+$iconTools = Join-Path (Split-Path -Parent $root) 'tools\icongen'
+if (Test-Path $iconTools) {
+    $dst = Join-Path $staging 'tools\icongen'
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    foreach ($f in @('IconGen.java', 'make-preview.ps1', 'VerifyFromApk.java')) {
+        $p = Join-Path $iconTools $f
+        if (Test-Path $p) { Copy-Item -LiteralPath $p -Destination $dst -Force }
+    }
+    $srcDir = Join-Path $iconTools 'source'
+    if (Test-Path $srcDir) {
+        Copy-Item -LiteralPath $srcDir -Destination $dst -Recurse -Force
+    }
+}
+
+# drop build output and local caches
+Get-ChildItem -LiteralPath $staging -Recurse -Directory -Force |
+    Where-Object { $_.Name -in @('build', '.gradle', '.idea', 'captures', 'externalNativeBuild') } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+
+# NOTE: do not use Get-ChildItem -Include together with -LiteralPath here --
+# on PowerShell 5.1 that combination matches every file and wipes the staging copy.
+Get-ChildItem -LiteralPath $staging -Recurse -File -Force |
+    Where-Object { $_.Name -like '*.iml' -or $_.Name -eq 'local.properties' } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+
+Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $zipOut -CompressionLevel Optimal
+Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+
+Write-Host ("ZIP  : {0} ({1} KB)" -f $zipOut, [math]::Round((Get-Item $zipOut).Length / 1KB, 1))

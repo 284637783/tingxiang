@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>离线听书 · 断句与韵律调试台</title>
+<style>
+  :root {
+    --primary: #2656A8;
+    --primary-soft: #EAF0FA;
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --text: #1A1C1E;
+    --sub: #6B7280;
+    --muted: #9AA0A6;
+    --line: #E6E8EB;
+    --warn: #C0392B;
+    --highlight: #FFF3CD;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 14px; line-height: 1.7;
+  }
+  header {
+    background: var(--primary); color: #fff; padding: 18px 24px;
+  }
+  header h1 { margin: 0; font-size: 19px; font-weight: 700; }
+  header p { margin: 4px 0 0; font-size: 12px; opacity: .85; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 24px 60px; }
+  .cols { display: grid; grid-template-columns: 420px 1fr; gap: 20px; align-items: start; }
+  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 14px; color: var(--sub); font-weight: 600; }
+  textarea {
+    width: 100%; height: 320px; border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px; font: inherit; font-size: 13px; resize: vertical; color: var(--text);
+  }
+  textarea:focus { outline: none; border-color: var(--primary); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .chip {
+    font-size: 12px; padding: 6px 12px; border-radius: 14px; cursor: pointer;
+    background: var(--primary-soft); color: var(--primary); user-select: none; border: 1px solid transparent;
+  }
+  .chip.on { background: var(--primary); color: #fff; }
+  .slider-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  .slider-row span:first-child { width: 92px; font-size: 13px; color: var(--sub); }
+  .slider-row input { flex: 1; accent-color: var(--primary); }
+  .slider-row b { width: 58px; text-align: right; font-weight: 500; color: var(--sub); font-size: 12px; }
+  .btn {
+    background: var(--primary); color: #fff; border: none; border-radius: 8px;
+    padding: 9px 18px; font-size: 14px; cursor: pointer; font-family: inherit;
+  }
+  .btn.ghost { background: var(--primary-soft); color: var(--primary); }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+  .stat { background: var(--card); border-radius: 10px; padding: 12px 14px; }
+  .stat .n { font-size: 21px; font-weight: 700; color: var(--primary); }
+  .stat .l { font-size: 12px; color: var(--muted); }
+  .utt { border-left: 3px solid var(--line); padding: 8px 0 8px 12px; margin-bottom: 10px; }
+  .utt.t-title { border-left-color: var(--primary); background: var(--primary-soft); border-radius: 0 8px 8px 0; }
+  .utt.t-dialogue { border-left-color: #E67E22; }
+  .utt.t-list { border-left-color: #27AE60; }
+  .utt-head { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+  .badge { padding: 1px 7px; border-radius: 4px; background: var(--bg); color: var(--sub); }
+  .badge.title { background: var(--primary); color: #fff; }
+  .badge.dialogue { background: #FDEBD0; color: #A04000; }
+  .badge.list { background: #DFF5E7; color: #1E7A46; }
+  .utt-text { font-size: 15px; margin: 3px 0 2px; }
+  .utt-ssml {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px; color: var(--sub); background: var(--bg);
+    padding: 6px 8px; border-radius: 6px; word-break: break-all;
+  }
+  .utt-ssml .tag { color: #B03A2E; font-weight: 600; }
+  .utt-ssml .pin { color: #7D3C98; font-weight: 600; }
+  .note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .warn { color: var(--warn); }
+  .divider { height: 1px; background: var(--line); margin: 14px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>离线听书 · 断句与韵律调试台</h1>
+  <p>与手机端 ArkTS 文本管线同源的 JS 镜像：归一化 → 数字中文化 → 多音字纠偏 → 断句 → SSML</p>
+</header>
+
+<div class="wrap">
+  <div class="stats">
+    <div class="stat"><div class="n" id="s-count">0</div><div class="l">朗读单元</div></div>
+    <div class="stat"><div class="n" id="s-chars">0</div><div class="l">朗读字符</div></div>
+    <div class="stat"><div class="n" id="s-pause">0</div><div class="l">累计停顿(秒)</div></div>
+    <div class="stat"><div class="n" id="s-dict">0</div><div class="l">多音字词条</div></div>
+  </div>
+
+  <div class="cols">
+    <div>
+      <div class="card">
+        <h2>原文</h2>
+        <textarea id="src"></textarea>
+        <div class="row">
+          <button class="btn" id="run">重新断句</button>
+          <button class="btn ghost" id="sample">载入示例</button>
+        </div>
+        <div class="note">改完点「重新断句」。输出即为送进 Core Speech Kit 的文本。</div>
+      </div>
+
+      <div class="card">
+        <h2>文本处理选项</h2>
+        <div class="row">
+          <span class="chip on" data-opt="expandNumbers">数字中文化</span>
+          <span class="chip on" data-opt="correctPolyphone">多音字纠偏</span>
+          <span class="chip" data-opt="skipBrackets">跳过括号补充</span>
+          <span class="chip" data-opt="skipCodeBlocks">跳过代码块</span>
+          <span class="chip on" data-opt="useBreaks">显式停顿标签</span>
+        </div>
+        <div class="divider"></div>
+        <div class="slider-row"><span>语速</span><input type="range" id="speed" min="0.5" max="2" step="0.05" value="1"><b id="speed-v">1.00×</b></div>
+        <div class="slider-row"><span>段落停顿</span><input type="range" id="para" min="100" max="1500" step="20" value="520"><b id="para-v">520ms</b></div>
+        <div class="slider-row"><span>句末停顿</span><input type="range" id="sent" min="50" max="800" step="10" value="220"><b id="sent-v">220ms</b></div>
+        <div class="slider-row"><span>逗号停顿</span><input type="range" id="comma" min="0" max="500" step="10" value="110"><b id="comma-v">110ms</b></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>朗读单元</h2>
+      <div id="out"></div>
+    </div>
+  </div>
+</div>
+
+<script src="core.js"></script>
+<script>
+  var SAMPLE = [
+    '第一章 重庆的雾',
+    '',
+    '1949年11月20日下午3点05分，江北码头的雾还没散。老周把行囊往肩上一甩，朝银行的方向走去。',
+    '“你终于肯回来了。”有人在雾里喊。',
+    '老周没有回头，只是低声说了一句：“重庆的雾，散得慢；有些话，也散得慢。”',
+    '他想起自己在南岸的那三年——每天要给母亲写一封信，信里从来只写天气。',
+    '这一趟回来，他带了23,500块钱和一张1998年的旧照片。照片上的银行行长还年轻，冲镜头笑着。',
+    '',
+    '雾里传来自行车的铃声，叮铃，叮铃。',
+    '……他终于停下了脚步。',
+    '',
+    '第二章 分岔口',
+    '',
+    '两条路，一条通向东岸的工厂，一条通往老城区的巷子。他站在分岔口，看了看手表（那块表已经慢了5分钟），',
+    '又看了看手里那张写着“下午4:30在茶馆见”的纸条。',
+    '「两条路都要走。」他对自己说，「只是先走哪一条的问题。」',
+    '',
+    '这一次，他选择了那条更长的路。'
+  ].join('\n');
+
+  var $ = function (id) { return document.getElementById(id); };
+  var settings = OT.defaultSettings();
+  var profile = OT.defaultProfile();
+
+  function esc(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function highlight(code) {
+    var html = esc(code);
+    html = html.replace(/(&lt;\/?)(break|prosody)([^&]*?)(&gt;)/g,
+      '<span class="tag">$1$2$3$4</span>');
+    html = html.replace(/(\[=[a-zA-Zǎàáâēéěèīíǐìōóǒòūúǔùǖǘǚǜü]+\])/g,
+      '<span class="pin">$1</span>');
+    return html;
+  }
+
+  function render() {
+    var src = $('src').value;
+    var list = OT.prepare(src, settings);
+    var totalPause = 0, totalChars = 0;
+    var html = '';
+    for (var i = 0; i < list.length; i++) {
+      var u = list[i];
+      totalPause += u.pauseAfterMs;
+      totalChars += u.text.length;
+      var adj = OT.adjustFor(u, profile);
+      var ssml = OT.buildSsml(u, profile);
+      var badge = u.kind === 'title' ? 'title' : (u.kind === 'dialogue' ? 'dialogue' : (u.kind === 'list' ? 'list' : ''));
+      html += '<div class="utt t-' + u.kind + '">';
+      html += '<div class="utt-head"><span>#' + (i + 1) + '</span>';
+      if (badge) { html += '<span class="badge ' + badge + '">' + u.kind + '</span>'; }
+      html += '<span>停顿 ' + u.pauseAfterMs + 'ms</span>';
+      html += '<span>语速 ' + adj.speed.toFixed(2) + '×</span>';
+      html += '<span>音调 ' + adj.pitch.toFixed(2) + '×</span></div>';
+      html += '<div class="utt-text">' + esc(u.text) + '</div>';
+      html += '<div class="utt-ssml">' + highlight(ssml) + '</div>';
+      html += '</div>';
+    }
+    $('out').innerHTML = html || '<div class="note">没有可朗读的内容。</div>';
+    $('s-count').textContent = list.length;
+    $('s-chars').textContent = totalChars;
+    $('s-pause').textContent = (totalPause / 1000).toFixed(1);
+    $('s-dict').textContent = OT.dictSize();
+  }
+
+  function bindRange(id, label, fmt, apply) {
+    var el = $(id);
+    var out = $(label);
+    el.addEventListener('input', function () {
+      out.textContent = fmt(parseFloat(el.value));
+      apply(parseFloat(el.value));
+      render();
+    });
+  }
+
+  bindRange('speed', 'speed-v', function (v) { return v.toFixed(2) + '×'; }, function (v) { profile.speed = v; });
+  bindRange('para', 'para-v', function (v) { return v + 'ms'; }, function (v) { settings.paragraphPauseMs = v; });
+  bindRange('sent', 'sent-v', function (v) { return v + 'ms'; }, function (v) { settings.sentencePauseMs = v; });
+  bindRange('comma', 'comma-v', function (v) { return v + 'ms'; }, function (v) { settings.commaPauseMs = v; });
+
+  var chips = document.querySelectorAll('.chip[data-opt]');
+  for (var i = 0; i < chips.length; i++) {
+    chips[i].addEventListener('click', function (e) {
+      var key = e.target.getAttribute('data-opt');
+      if (key === 'useBreaks') { profile.useBreaks = !profile.useBreaks; }
+      else { settings[key] = !settings[key]; }
+      e.target.classList.toggle('on');
+      render();
+    });
+  }
+
+  $('run').addEventListener('click', render);
+  $('sample').addEventListener('click', function () { $('src').value = SAMPLE; render(); });
+
+  $('src').value = SAMPLE;
+  render();
+</script>
+</body>
+</html>

@@ -1,0 +1,57 @@
+{
+  "app": {
+    "signingConfigs": [
+      {
+        "name": "default",
+        "type": "local",
+        // 证书请在 DevEco Studio: File > Project Structure > Signing Configs 里用自动签名生成，
+        // 不要把 p12/csr 等敏感文件提交到代码仓库。
+        "material": {
+          "storePassword": "",
+          "keyPassword": "",
+          "storeFile": "",
+          "keyAlias": "",
+          "profile": "",
+          "signAlg": "SHA256withECDSA",
+          "storeFileType": "p12"
+        }
+      }
+    ],
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        "compatibleSdkVersion": "5.0.0(12)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}

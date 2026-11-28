@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "离线听书主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "离线有声书阅读与播报"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "离线听书"
+    },
+    {
+      "name": "perm_background_reason",
+      "value": "在后台保持播书进程运行，避免锁屏后中断朗读"
+    }
+  ]
+}

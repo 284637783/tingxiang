@@ -1,0 +1,24 @@
+# ---- 构建产物 / 依赖缓存 ----
+android/app/build/
+android/build/
+android/.gradle/
+android/.idea/
+android/local.properties
+android/captures/
+.gradle/
+build/
+.idea/
+*.iml
+
+# ---- 便携工具链（1.3 GB，不入库）----
+android-toolchain/
+
+# ---- 交付产物（放在 Releases 里，不进 git 历史）----
+*.apk
+*.zip
+!android/app/src/main/res/**/*.zip
+
+# ---- 系统垃圾 ----
+.DS_Store
+Thumbs.db
+*.log

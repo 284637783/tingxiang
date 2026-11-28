@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  自适应图标背景层：纯净的紫色渐变，铺满整个 108dp 画布。
+  启动器会把 108dp 画布裁成中间 72dp 的形状，所以背景必须满幅，不能放主体。
+  由 tools/icongen/IconGen.java 从 source/app-icon.png 拟合生成，勿手工改。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <bitmap
+            android:src="@drawable/ic_launcher_bg"
+            android:gravity="fill" />
+    </item>
+</layer-list>

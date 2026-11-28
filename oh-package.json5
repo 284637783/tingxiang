@@ -1,0 +1,11 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "offlinelisten",
+  "version": "1.0.0",
+  "description": "Mate70 离线有声书播放器",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hvigor": "5.0.0",
+    "@ohos/hvigor-ohos-plugin": "5.0.0"
+  }
+}

@@ -1,0 +1,144 @@
+package com.offlinelisten.booktts.core.text
+
+import java.util.Locale
+
+/**
+ * SSML / 韵律构造器（Android 适配版）。
+ *
+ * 与鸿蒙版的差异（有意为之）：
+ *  - 鸿蒙版用 [=pinyin] 原生标注、多音字不需要额外处理；Android 引擎不认这个标记，
+ *    所以这里要么改写成 <phoneme alphabet="ipa" ph="...">，要么彻底删掉。
+ *  - Android 侧要输出完整 <speak>…</speak>，停顿才能交给引擎；
+ *    useSsml=false 时必须返回纯文本（停顿由播放层按 pauseAfterMs 自行控制）。
+ *
+ * 逐行对应 ArkTS：entry/src/main/ets/core/text/SsmlBuilder.ets
+ */
+
+/** 全局语音参数（用户在设置页调节） */
+data class VoiceProfile(
+    /** 语速倍率 0.5 - 2.0 */
+    val speed: Float = 1.0f,
+    /** 音量 0.0 - 1.0 */
+    val volume: Float = 1.0f,
+    /** 音调倍率 0.5 - 2.0 */
+    val pitch: Float = 1.0f,
+    /** 是否插入显式停顿标签 */
+    val useBreaks: Boolean = true,
+    /** 标题朗读时的减速比例 */
+    val titleRate: Float = 0.94f,
+    /** 对话的音调微调（正数=更亮） */
+    val dialoguePitch: Float = 0.03f,
+    /** 是否把多音字标记改写成 <phoneme> 标签 */
+    val usePhoneme: Boolean = false,
+    /** 是否输出 SSML（<speak>/<break>/<prosody>） */
+    val useSsml: Boolean = false,
+    /**
+     * 请求引擎使用指定性别的音色："male" / "female" / null。
+     *
+     * 只在开启 SSML 时生效 —— 走 `<voice gender="male">` 这个标准标签。
+     * 认这个标签的引擎会直接换一条**真正的男声**；
+     * 不认的引擎会忽略它，表现和现在一样（靠变调模拟）。
+     * 所以它只是一次尝试，不会带来负面影响。
+     */
+    val voiceGender: String? = null,
+)
+
+/** 逐句的语音参数 */
+data class SpeechAdjust(
+    val speed: Float = 1.0f,
+    val volume: Float = 1.0f,
+    val pitch: Float = 1.0f,
+)
+
+private val ELLIPSIS = Regex("(?:……|…|‥)+")
+private val DASH = Regex("——|—+")
+private val MULTI_SPACE = Regex("[ \\t]{2,}")
+
+/**
+ * SSML / 韵律构造器。
+ */
+object SsmlBuilder {
+
+    /**
+     * 生成送入 TTS 引擎的文本（含韵律标注）。
+     */
+    fun build(utterance: Utterance, profile: VoiceProfile): String {
+        var text: String = sanitize(utterance.text)
+
+        // 多音字标记：要么改写成 <phoneme>，要么彻底删掉，绝不能把 [=chóng] 念出来
+        text = if (profile.usePhoneme) {
+            PhonemeAnnotator.toPhonemeMarkup(text)
+        } else {
+            PhonemeAnnotator.stripMarkers(text)
+        }
+
+        if (profile.useSsml) {
+            if (profile.useBreaks) {
+                text = ELLIPSIS.replace(text, "<break time=\"420ms\"/>")
+                text = DASH.replace(text, "<break time=\"260ms\"/>")
+            }
+            // 注意：这里**不**再输出 <prosody rate>。
+            // 语速由播放层的 MediaPlayer.setPlaybackParams 承担（带音高保持、与引擎无关），
+            // 再叠加 prosody 会变成双倍语速。
+            //
+            // <voice gender="..."> 是 SSML 的标准标签：请求引擎换一条**对应性别**的音色。
+            // 认它的引擎能直接给出真正的男声；不认的引擎会忽略，
+            // 表现和现在一样（靠变调模拟）—— 只是多一次尝试，没有副作用。
+            val g = profile.voiceGender
+            text = if (g == "male" || g == "female") {
+                "<speak><voice gender=\"$g\">" + text + "</voice></speak>"
+            } else {
+                "<speak>" + text + "</speak>"
+            }
+        }
+        return text
+    }
+
+    /**
+     * 逐句的语速/音调微调。
+     */
+    fun adjust(utterance: Utterance, profile: VoiceProfile): SpeechAdjust {
+        var speed: Float = profile.speed
+        var volume: Float = profile.volume
+        var pitch: Float = profile.pitch
+        if (utterance.kind == UtteranceKind.TITLE) {
+            speed = profile.speed * profile.titleRate
+            pitch = profile.pitch * 0.98f
+        } else if (utterance.kind == UtteranceKind.DIALOGUE) {
+            pitch = profile.pitch * (1 + profile.dialoguePitch)
+        }
+        speed = clamp(speed, 0.5f, 2.0f)
+        volume = clamp(volume, 0.0f, 1.0f)
+        pitch = clamp(pitch, 0.5f, 2.0f)
+        return SpeechAdjust(speed, volume, pitch)
+    }
+
+    /**
+     * 清洗文本中会被 XML 解析器误判的字符。
+     * 不做 &amp; 这类转义 —— 部分引擎会把转义序列当字面量读出来，
+     * 所以这里直接把这类符号换成口语说法。
+     */
+    fun sanitize(text: String): String {
+        var out: String = text
+        out = out.replace("<", " ")
+        out = out.replace(">", " ")
+        out = out.replace("&", "和")
+        out = MULTI_SPACE.replace(out, " ")
+        return out.trim()
+    }
+
+    /** 保留两位小数（与 ArkTS toFixed(2) 一致，且不受系统区域设置影响） */
+    private fun formatRate(rate: Float): String {
+        return String.format(Locale.US, "%.2f", rate)
+    }
+
+    private fun clamp(value: Float, min: Float, max: Float): Float {
+        if (value < min) {
+            return min
+        }
+        if (value > max) {
+            return max
+        }
+        return value
+    }
+}

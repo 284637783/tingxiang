@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  只备份设置项（SharedPreferences）。
+  书库文件与语音缓存体积大且可重新导入/生成，默认不参与备份。
+  注意：一旦声明了 <include>，其余域默认就不备份，因此不能再写多余的 <exclude>。
+-->
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+</full-backup-content>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+ 的备份/换机迁移规则。
+  只迁移设置项；书库文件与语音缓存不迁移（体积大且可重新生成）。
+  注意：声明了 <include> 之后其余域默认不参与，因此不再写多余的 <exclude>。
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>

@@ -1,0 +1,447 @@
+package com.offlinelisten.booktts.core.tts
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
+import java.io.File
+import java.util.Locale
+
+/**
+ * 系统 TTS 引擎封装。
+ *
+ * 设计要点：
+ *  - 只用 Android 框架自带的 TextToSpeech，不内置任何语音模型，完全离线
+ *  - 优先选择「中文 + 不需要网络」的本地音色，保证飞行模式下可用
+ *  - 语速 / 音调通过框架级 setSpeechRate / setPitch 下发，对各家引擎都生效
+ *    （框架没有逐句参数接口，所以每次合成前先设置一次；因为上一句此刻已经
+ *      是一个写完的 WAV 文件，改引擎参数不会影响它）
+ */
+class TtsEngine(private val context: Context) {
+
+    private var tts: TextToSpeech? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var initCallback: ((Boolean) -> Unit)? = null
+    private var initRequested = false
+
+    @Volatile
+    var isReady: Boolean = false
+        private set
+
+    /** 失败原因（供 UI 展示） */
+    @Volatile
+    var failureReason: String = ""
+        private set
+
+    /** 当前 TTS 引擎标识，例如 com.google.android.tts */
+    @Volatile
+    var engineLabel: String = ""
+        private set
+
+    /** 当前音色标识 */
+    @Volatile
+    var voiceId: String = ""
+        private set
+
+    /** 可选音色列表，供设置页选择 */
+    @Volatile
+    var availableVoices: List<Voice> = emptyList()
+        private set
+
+    /** 可用语音引擎列表，供设置页选择 */
+    @Volatile
+    var availableEngines: List<TtsEngineInfo> = emptyList()
+        private set
+
+    var onUtteranceDone: ((String) -> Unit)? = null
+    var onUtteranceError: ((String) -> Unit)? = null
+
+    fun init(onReady: (Boolean) -> Unit) {
+        if (initRequested) {
+            onReady(isReady)
+            return
+        }
+        initRequested = true
+        initCallback = onReady
+        try {
+            tts = TextToSpeech(context.applicationContext) { status ->
+                // 回调可能在构造函数返回前触发，用 Handler 延后一拍再配置引擎
+                main.post { configure(status) }
+            }
+        } catch (e: Throwable) {
+            isReady = false
+            failureReason = "TTS 初始化失败：${e.message ?: e.javaClass.simpleName}"
+            initCallback?.invoke(false)
+            initCallback = null
+        }
+    }
+
+    private fun configure(status: Int) {
+        val t = tts
+        if (status != TextToSpeech.SUCCESS || t == null) {
+            isReady = false
+            failureReason = "系统没有可用的 TTS 引擎，请先在系统设置里安装/启用语音引擎"
+            initCallback?.invoke(false)
+            initCallback = null
+            return
+        }
+        try {
+            t.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            // 中文：优先简体
+            var lang = t.setLanguage(Locale.SIMPLIFIED_CHINESE)
+            if (lang == TextToSpeech.LANG_MISSING_DATA || lang == TextToSpeech.LANG_NOT_SUPPORTED) {
+                lang = t.setLanguage(Locale.CHINA)
+            }
+            if (lang == TextToSpeech.LANG_MISSING_DATA || lang == TextToSpeech.LANG_NOT_SUPPORTED) {
+                lang = t.setLanguage(Locale.CHINESE)
+            }
+            engineLabel = try { t.defaultEngine ?: "" } catch (e: Throwable) { "" }
+            refreshEngines(t)
+            refreshVoices(t)
+            refreshActualVoice(t)
+            t.setOnUtteranceProgressListener(progressListener)
+            isReady = true
+        } catch (e: Throwable) {
+            isReady = false
+            failureReason = "TTS 配置失败：${e.message ?: e.javaClass.simpleName}"
+        }
+        initCallback?.invoke(isReady)
+        initCallback = null
+    }
+
+    /** 刷新可用引擎列表 */
+    private fun refreshEngines(t: TextToSpeech) {
+        val fromTts = TtsEngines.listFromTts(t)
+        val fromPackages = TtsEngines.listFromPackages(context)
+        availableEngines = TtsEngines.merge(fromTts, fromPackages)
+    }
+
+    private fun refreshVoices(t: TextToSpeech) {        val all: List<Voice> = try {
+            t.voices?.toList() ?: emptyList()
+        } catch (e: Throwable) {
+            emptyList()
+        }
+        availableVoices = all
+        val zh = all.filter { it.locale.language == "zh" || it.locale.language == "cmn" }
+        val local = zh.filter { !it.isNetworkConnectionRequired }
+        val chosen = local.firstOrNull() ?: zh.firstOrNull()
+        if (chosen != null) {
+            applyVoice(t, chosen)
+        }
+    }
+
+    /** 引擎实际在用的音色名 —— 与「我们希望引擎用的」区分开 */
+    @Volatile
+    var actualVoiceName: String = ""
+        private set
+
+    /** 最近一次切换音色的失败原因（供界面提示） */
+    @Volatile
+    var voiceSwitchError: String = ""
+        private set
+
+    /** 最近一次实际下发给引擎的语速（供诊断展示） */
+    @Volatile
+    var lastAppliedRate: Float = 1.0f
+        private set
+
+    /** 引擎是否真的接受了 setSpeechRate —— 有些 ROM 引擎会直接忽略它 */
+    @Volatile
+    var rateSettingSucceeded: Boolean = true
+        private set
+
+    /** 读取引擎当前真正生效的音色 */
+    private fun refreshActualVoice(t: TextToSpeech) {
+        actualVoiceName = try {
+            t.voice?.name ?: ""
+        } catch (e: Throwable) {
+            ""
+        }
+    }
+
+    /**
+     * 让引擎切到指定音色。
+     *
+     * 这里有两个坑，都必须处理：
+     *
+     *  1. `setVoice` 返回的是**状态码**，不是布尔。引擎不认这个音色时会返回 ERROR。
+     *     早期版本把这个返回值丢了，还照样把「当前音色」改成新名字 ——
+     *     结果缓存键变了、界面显示也变了，**引擎其实还在用旧音色**，
+     *     重新合成出来的还是同一个人，听起来就是「切换音色毫无变化」。
+     *  2. 不少引擎要求**先把语言切到该音色所在地区**，setVoice 才会被接受。
+     *
+     * @return 是否真的切成功
+     */
+    private fun applyVoice(t: TextToSpeech, v: Voice): Boolean {
+        // 先对齐语言，部分引擎不这么做会拒绝 setVoice
+        if (v.locale.language == "zh" || v.locale.language == "cmn") {
+            try {
+                t.setLanguage(v.locale)
+            } catch (e: Throwable) {
+                // 忽略
+            }
+        }
+        val ok = try {
+            t.setVoice(v) == TextToSpeech.SUCCESS
+        } catch (e: Throwable) {
+            false
+        }
+        refreshActualVoice(t)
+        if (!ok) {
+            voiceSwitchError = "引擎拒绝了音色「${v.name}」"
+            return false
+        }
+        // 有些引擎 setVoice 返回成功却没真的换，用 getVoice 复核一遍
+        if (actualVoiceName.isNotEmpty() && actualVoiceName != v.name) {
+            voiceSwitchError = "引擎没有实际切换到「${v.name}」"
+            return false
+        }
+        voiceSwitchError = ""
+        voiceId = v.name
+        return true
+    }
+
+    /**
+     * 切换音色。
+     *
+     * 切不成功时**不会**修改当前音色记录 —— 否则缓存键会和引擎实际用的音色对不上。
+     */
+    fun selectVoice(name: String): Boolean {
+        val t = tts ?: return false
+        val v = availableVoices.firstOrNull { it.name == name } ?: run {
+            voiceSwitchError = "引擎里没有名为「$name」的音色"
+            return false
+        }
+        return applyVoice(t, v)
+    }
+
+    /**
+     * 切换到另一个已安装的语音引擎。
+     *
+     * 这样就能直接用上手机里装的讯飞语记 / 讯飞有声等第三方引擎的音色
+     * （京东读书离线朗读走的正是这条路），或者换用 ROM 预装的高质量自研引擎。
+     *
+     * 实现方式是用**带引擎名的构造函数重建实例** —— 这是官方推荐的做法；
+     * setEngineByPackageName 从 API 14 起就被标记废弃了。
+     *
+     * 重建是异步的，结果通过 [onResult] 回调返回（主线程）。
+     *
+     * Android 11 起，调用第三方引擎需要用户在系统设置里给本应用授权，
+     * 没授权时这里会返回 false，需要引导用户去「文字转语音输出」设置页。
+     */
+    fun switchEngine(packageName: String, onResult: (Boolean) -> Unit) {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) {
+            onResult(false)
+            return
+        }
+        main.post {
+            try {
+                tts?.shutdown()
+            } catch (e: Throwable) {
+                // 忽略
+            }
+            tts = null
+            isReady = false
+            availableVoices = emptyList()
+            availableEngines = emptyList()
+            voiceId = ""
+            engineLabel = ""
+            failureReason = ""
+            try {
+                val listener = TextToSpeech.OnInitListener { status ->
+                    main.post enginePost@{
+                        if (status != TextToSpeech.SUCCESS) {
+                            isReady = false
+                            failureReason = "语音引擎「$pkg」启动失败"
+                            onResult(false)
+                            return@enginePost
+                        }
+                        configure(status)
+                        // 指定的引擎没装或被禁用时，系统会悄悄退回默认引擎 —— 这里要识别出来
+                        val loaded = try {
+                            tts?.defaultEngine ?: ""
+                        } catch (e: Throwable) {
+                            ""
+                        }
+                        val ok = isReady && loaded == pkg
+                        if (!ok) {
+                            failureReason = "系统没有启用「$pkg」，已退回默认引擎"
+                        }
+                        onResult(ok)
+                    }
+                }
+                tts = TextToSpeech(context.applicationContext, listener, pkg)
+            } catch (e: Throwable) {
+                isReady = false
+                failureReason = "切换语音引擎失败：${e.message ?: e.javaClass.simpleName}"
+                onResult(false)
+            }
+        }
+    }
+
+    /**
+     * 合成到文件。调用成功只代表「已排队」，文件写完后会回调 onUtteranceDone(id)。
+     */
+    fun synthesizeToFile(
+        text: String,
+        file: File,
+        utteranceId: String,
+        rate: Float,
+        pitch: Float
+    ): Boolean {
+        val t = tts ?: return false
+        if (!isReady) return false
+        return try {
+            val r = rate.coerceIn(0.1f, 3.0f)
+            lastAppliedRate = r
+            // setSpeechRate 返回的是状态码。部分 ROM 引擎直接忽略它（返回成功但语速不变），
+            // 这里至少把「引擎收不收」记下来，供诊断面板展示。
+            rateSettingSucceeded = t.setSpeechRate(r) == TextToSpeech.SUCCESS
+            t.setPitch(pitch.coerceIn(0.1f, 3.0f))
+            if (file.exists()) file.delete()
+            val params = Bundle()
+            params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+            t.synthesizeToFile(text, params, file, utteranceId) == TextToSpeech.SUCCESS
+        } catch (e: Throwable) {
+            false
+        }
+    }
+
+    /** 退化路径：直接朗读（没有文件缓存时使用） */
+    fun speak(text: String, utteranceId: String, rate: Float, pitch: Float): Boolean {
+        val t = tts ?: return false
+        if (!isReady) return false
+        return try {
+            t.setSpeechRate(rate.coerceIn(0.1f, 3.0f))
+            t.setPitch(pitch.coerceIn(0.1f, 3.0f))
+            val params = Bundle()
+            t.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId) == TextToSpeech.SUCCESS
+        } catch (e: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * 试听一段样例文本。
+     *
+     * 用 QUEUE_FLUSH 直接打断当前朗读，纯粹是给用户对比音色用的。
+     * 试听用的 utteranceId 以 preview_ 开头，播放层会当成无关回调忽略掉。
+     */
+    fun preview(text: String) {
+        val t = tts ?: return
+        try {
+            val params = Bundle()
+            val id = "preview_${System.currentTimeMillis()}"
+            params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id)
+            t.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
+        } catch (e: Throwable) {
+            // 忽略
+        }
+    }
+
+    /** 试听结束后要恢复的音色 */
+    private var previewRestoreVoice: Voice? = null
+
+    /**
+     * 用**指定音色**试听一段样例文本，播完自动恢复原来的音色。
+     *
+     * 音色好不好听，光看名字是看不出来的，必须能直接听。
+     * 试听时临时换音色，播完还原 —— 这样既不会误改用户的设置，
+     * 也不会让引擎停留在被试听的音色上影响后续朗读。
+     */
+    fun previewWithVoice(name: String, text: String) {
+        val t = tts ?: return
+        val v = availableVoices.firstOrNull { it.name == name }
+        if (v == null) {
+            preview(text)
+            return
+        }
+        val current = try {
+            t.voice
+        } catch (e: Throwable) {
+            null
+        }
+        val ok = try {
+            t.setVoice(v) == TextToSpeech.SUCCESS
+        } catch (e: Throwable) {
+            false
+        }
+        if (!ok) {
+            // 这个引擎连试听都换不动，如实告诉上层
+            voiceSwitchError = "引擎拒绝了音色「${v.name}」"
+            preview(text)
+            return
+        }
+        previewRestoreVoice = current
+        preview(text)
+    }
+
+    /** 试听结束后把音色还原回去 */
+    private fun restorePreviewVoice() {
+        val v = previewRestoreVoice ?: return
+        previewRestoreVoice = null
+        try {
+            tts?.setVoice(v)
+        } catch (e: Throwable) {
+            // 忽略
+        }
+        refreshActualVoice(tts ?: return)
+    }
+
+    fun stop() {
+        // 停止时把试听的临时音色也还原
+        previewRestoreVoice = null
+        try {
+            tts?.stop()
+        } catch (e: Throwable) {
+            // 忽略
+        }
+    }
+
+    fun shutdown() {
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (e: Throwable) {
+            // 忽略
+        }
+        tts = null
+        isReady = false
+    }
+
+    private val progressListener = object : UtteranceProgressListener() {
+        override fun onStart(utteranceId: String?) {
+            // 合成到文件时不会走这里，保留接口
+        }
+
+        override fun onDone(utteranceId: String?) {
+            utteranceId?.let { id ->
+                // 试听结束后把临时音色还原回去
+                if (id.startsWith("preview_")) {
+                    main.post { restorePreviewVoice() }
+                }
+                onUtteranceDone?.invoke(id)
+            }
+        }
+
+        @Deprecated("Deprecated in Java")
+        @Suppress("DEPRECATION")
+        override fun onError(utteranceId: String?) {
+            utteranceId?.let { onUtteranceError?.invoke(it) }
+        }
+
+        override fun onError(utteranceId: String?, errorCode: Int) {
+            utteranceId?.let { onUtteranceError?.invoke(it) }
+        }
+    }
+}

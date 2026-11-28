@@ -1,0 +1,8 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/Player",
+    "pages/Chapters",
+    "pages/SettingsPage"
+  ]
+}

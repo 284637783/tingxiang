@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  自适应图标前景层：主体（耳机 + 音符 + 书）。
+  主体被缩放到 108dp 画布中央约 60dp 的安全区内，任何启动器遮罩（圆形 / 圆角方形）
+  都不会裁到它——这正是 v1.4.7 把整张图铺在背景层导致耳机头顶和书底被切掉的原因。
+  由 tools/icongen/IconGen.java 从 source/app-icon.png 抠出，勿手工改。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <bitmap
+            android:src="@drawable/ic_launcher_fg"
+            android:gravity="fill" />
+    </item>
+</layer-list>

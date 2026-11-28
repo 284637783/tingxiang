@@ -1,0 +1,17 @@
+# 统一按 LF 存放与检出，避免不同平台来回提交把整文件改一遍
+* text=auto eol=lf
+
+# 二进制，不做换行转换
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary
+*.ttf binary
+*.otf binary
+*.mp3 binary
+*.wav binary
+*.zip binary
+*.jar binary
+*.keystore binary
+*.jks binary
+*.apk binary

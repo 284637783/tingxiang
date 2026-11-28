@@ -1,0 +1,325 @@
+/**
+ * 多音字纠偏引擎。
+ *
+ * TTS 引擎没有上下文时会把"重庆"读成"chóng qìng"以外的怪音、"银行"读成"yín xíng"，
+ * 这是"机械音"最典型的破绽。这里用「字符 + 默认读音 + 上下文触发词」做规则判定，
+ * 命中后在字符前插入 [=pinyin] 发音标注（Core Speech Kit 原生支持）。
+ *
+ * 词典格式：字符|默认读音|异读音|前置触发字(逗号分隔)|后置触发字(逗号分隔)
+ * 触发字是与多音字"相邻"的单字（个别为双字词），前置=出现在该字之前、后置=出现在该字之后。
+ * 例如：行|xíng|háng|银,同,一,车,商|本,分,支,业,人
+ *   → "银行"(银在行前)、"同行"(同在前)、"行业"(业在后) 读 háng
+ */
+
+/** 一条触发规则 */
+export class PolyphoneTrigger {
+  pinyin: string = '';
+  before: string[] = [];
+  after: string[] = [];
+}
+
+/** 一个多音字条目 */
+export class PolyphoneEntry {
+  char: string = '';
+  defaultPinyin: string = '';
+  triggers: PolyphoneTrigger[] = [];
+}
+
+const RAW_DICT: string[] = [
+  '行|xíng|háng|银,同,一,车,商,本,分,支|业',
+  '行|xíng|zhǎng||长',
+  '重|zhòng|chóng|复,新,叠,逢,影,修,印,听,读,启,来|庆,复,新,叠,逢,影,修,印,听,读,启,来',
+  '长|cháng|zhǎng|校,班,部,家,生,队,组,村,市,省,县,会,董,书|大,成',
+  '了|le|liǎo|明,解,结,不,一|解,结',
+  '的|de|dí||确',
+  '还|hái|huán|归,偿,退,返|钱,本,给,去,书,债,回',
+  '得|de|dé|获,到,觉,显,懂,免,值,记,舍,特|力,罪,意',
+  '得|de|děi|就,总|亏',
+  '地|de|dì|土,大,陆,产,本,当,此,每,随,阵,基,领|上,下,面,方,点,位,区,球,图,理,铁',
+  '差|chā|chà|相,误,偏,一,不,多,太,劲,异|不,多,太,劲,一',
+  '差|chā|chāi|出,任,遣|',
+  '传|chuán|zhuàn|自,列|记,略',
+  '朝|cháo|zhāo|唐,王,宋,明,元,清|代,阳',
+  '兴|xīng|xìng|高,扫,助,即,不,幸,尽|趣,致,高,头,味',
+  '曲|qū|qǔ|歌,乐,小,旋,赞,组,交,戏,唱,谱|子,调,谱',
+  '血|xuè|xiě|流,鲜,出|大|液,汗,块',
+  '觉|jué|jiào|睡,午,一,卧,困|',
+  '冠|guān|guàn|夺,连,三|军,名',
+  '率|lǜ|shuài|领,坦,直,轻|真,先',
+  '参|cān|shēn|人,海,党,丹|',
+  '参|cān|cēn||差',
+  '藏|cáng|zàng|西,宝|族',
+  '弹|dàn|tán||琴,劾,压,奏,唱,跳,力,性',
+  '调|diào|tiáo||皮,戏,侃,匀,教',
+  '累|lèi|lěi||计',
+  '累|lèi|léi|疲,劳|',
+  '薄|bó|báo||饼,纸,片,被,酒',
+  '薄|bó|bò||荷',
+  '处|chǔ|chù|罚,惩|好,坏,到,各,住,事,部',
+  '畜|chù|xù|生|牧',
+  '塞|sāi|sè|闭,堵,瓶|车,子,闭',
+  '塞|sāi|sài|边,要|外,上',
+  '散|sàn|sǎn|分,松,懒,零,披|文,开,漫,落',
+  '折|zhé|shé||了,本,价',
+  '折|zhé|zhē||腾',
+  '中|zhōng|zhòng|看,打,被,一|奖,弹,毒,暑,意,枪,招,签',
+  '露|lù|lòu|出,显|面,馅,脸,马',
+  '落|luò|là||下',
+  '落|luò|lào||枕',
+  '模|mó|mú|规,大|样,具,型,仿,拟,式',
+  '宁|níng|nìng|可,愿|死,缺',
+  '强|qiáng|qiǎng|勉|迫,逼,求,人',
+  '强|qiáng|jiàng|倔|嘴',
+  '屏|píng|bǐng||息,气',
+  '干|gān|gàn|能,树,才,骨,主,事,大|部,活,流,劲,线',
+  '空|kōng|kòng|有,抽|白,地,隙,闲,儿',
+  '便|biàn|pián||宜',
+  '划|huá|huà|计,规,策|分,线,代,画,船,时',
+  '好|hǎo|hào|嗜,爱|学,客,胜,强,奇,战',
+  '假|jiǎ|jià|放,请,事,病|期,暑,寒,条',
+  '教|jiāo|jiào||育,室,学,材,训,请,师,务',
+  '相|xiāng|xiàng|长,印,宰|片,册,机,貌',
+  '应|yīng|yìng|供,回,适|该,当,答,用,聘,届',
+  '乐|lè|yuè|音,民,交,作|器,曲,团,谱',
+  '校|xiào|jiào||对,正,验,准,场,阅',
+  '系|xì|jì||鞋,扣',
+  '扎|zhā|zā|包|针,绷',
+  '扎|zhā|zhá||进,手,挣',
+  '为|wéi|wèi|以,认|了,因,何,成,作',
+  '似|sì|shì||的',
+  '种|zhǒng|zhòng||地,田',
+  '当|dāng|dàng|上,恰,适,妥,作,成|铺,票',
+  '倒|dǎo|dào|是,偏|退,立,过,春',
+  '恶|è|ě||心',
+  '恶|è|wù||厌,可,万',
+  '发|fā|fà|理,白,头|型,丝,辫',
+  '分|fēn|fèn|成,身,过,本,养,缘|子',
+  '缝|féng|fèng||隙,裂,门',
+  '更|gēng|gèng||加,改,换,正',
+  '供|gōng|gòng||品,桌',
+  '喝|hē|hè||彩,令,问',
+  '和|hé|hè||面',
+  '和|hé|huò||药,弄',
+  '荷|hé|hè||枪',
+  '华|huá|huà||山,佗',
+  '渐|jiàn|jiān||进,变',
+  '角|jiǎo|jué|主,配,唱|色,逐',
+  '结|jié|jiē||巴,实,子',
+  '尽|jǐn|jìn|无,不,早|管,快,量,早,情,可,是',
+  '咖|kā|gā||喱',
+  '卡|kǎ|qiǎ|关|住,壳,子',
+  '壳|ké|qiào||子,地,甲,贝',
+  '拉|lā|lá||稀,肚',
+  '勒|lè|lēi||紧,住,令',
+  '淋|lín|lìn||雨,湿',
+  '溜|liū|liù||冰,走,烟',
+  '蒙|méng|mēng||骗,混',
+  '蒙|méng|měng||古,族',
+  '难|nán|nàn|灾,遇,患|住,民',
+  '呢|ne|ní||子,绒',
+  '拧|níng|nǐng||螺,开,紧',
+  '迫|pò|pǎi||炮',
+  '铺|pū|pù|床,店|子,位',
+  '奇|qí|jī||数',
+  '翘|qiáo|qiào||辫',
+  '切|qiē|qiè|一,亲,确,殷,贴,关,真|',
+  '亲|qīn|qìng||家',
+  '圈|quān|juàn|猪,羊,书,戏|子',
+  '扫|sǎo|sào||帚',
+  '色|sè|shǎi|掉,褪,染,串|',
+  '舍|shě|shè||宿,下',
+  '盛|shèng|chéng||饭,汤,东',
+  '宿|sù|xiǔ|一|夜',
+  '宿|sù|xiù||星,八',
+  '挑|tiāo|tiǎo||战,衅,逗,明',
+  '帖|tiē|tiě|请,字,画|',
+  '帖|tiē|tiè||服,妥',
+  '吐|tǔ|tù||出,血',
+  '拓|tà|tuò||片,本,印',
+  '尉|wèi|yù||迟',
+  '纤|xiān|xiàn||维',
+  '鲜|xiān|xiǎn||为',
+  '要|yào|yāo||挟',
+  '占|zhàn|zhān||卜',
+  '涨|zhǎng|zhàng||红,脑',
+  '着|zhe|zháo||急,火,凉',
+  '着|zhe|zhuó||重,装,落,手',
+  '着|zhe|zhāo||数',
+  '正|zhèng|zhēng||月',
+  '只|zhǐ|zhī|一,两,几|',
+  '转|zhuǎn|zhuàn||圈,子,自,公',
+  '待|dài|dāi||会,着',
+  '载|zài|zǎi|下,装,记|重,客,誉,体',
+  '挣|zhēng|zhèng||脱,钱',
+  '削|xiāo|xuē||弱,减,去,剥',
+  '咽|yàn|yān||气',
+  '咽|yàn|yè|呜|',
+  '钻|zuān|zuàn||石',
+  '澄|chéng|dèng||清',
+  '称|chēng|chèn|匀,对|称,职',
+  '乘|chéng|shèng||之',
+  '匙|chí|shi||钥',
+  '创|chuàng|chuāng||伤,口,面',
+  '答|dá|dā||应',
+  '提|tí|dī||防',
+  '给|gěi|jǐ||予',
+  '哈|hā|hǎ||欠',
+  '汗|hàn|hán||马,血,可',
+  '号|hào|háo||叫,啕',
+  '横|héng|hèng|蛮|行',
+  '几|jǐ|jī|茶,明|案,净',
+  '济|jǐ|jì|经,救,同|济,世,宁',
+  '劲|jìn|jìng|强,刚,带|头,旅,敌',
+  '肋|lèi|lē||骨',
+  '泡|pào|pāo||饭',
+  '缩|suō|sù||砂,绒',
+  '曾|céng|zēng||祖,父',
+  '臭|chòu|xiù||味',
+  '担|dān|dàn|扁|子',
+  '度|dù|duó|揣,忖|',
+  '背|bèi|bēi||包,负',
+  '扁|biǎn|piān||担,豆',
+  '与|yǔ|yù||共,参'
+];
+
+const DICT: Map<string, PolyphoneEntry> = new Map<string, PolyphoneEntry>();
+
+function splitList(raw: string): string[] {
+  const out: string[] = [];
+  if (raw.length === 0) {
+    return out;
+  }
+  const parts: string[] = raw.split(',');
+  for (let i = 0; i < parts.length; i++) {
+    const p: string = parts[i].trim();
+    if (p.length > 0) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+function buildDict(): void {
+  for (let i = 0; i < RAW_DICT.length; i++) {
+    const row: string = RAW_DICT[i];
+    const cols: string[] = row.split('|');
+    if (cols.length < 3) {
+      continue;
+    }
+    const ch: string = cols[0];
+    if (ch.length !== 1) {
+      continue;
+    }
+    let entry: PolyphoneEntry | undefined = DICT.get(ch);
+    if (entry === undefined) {
+      entry = new PolyphoneEntry();
+      entry.char = ch;
+      entry.defaultPinyin = cols[1];
+      DICT.set(ch, entry);
+    }
+    const trigger: PolyphoneTrigger = new PolyphoneTrigger();
+    trigger.pinyin = cols[2];
+    trigger.before = cols.length > 3 ? splitList(cols[3]) : [];
+    trigger.after = cols.length > 4 ? splitList(cols[4]) : [];
+    entry.triggers.push(trigger);
+  }
+}
+
+buildDict();
+
+/** 上下文窗口大小（前后各取几个字） */
+const WINDOW: number = 6;
+
+/**
+ * 判断某个字在当前上下文下该读哪个音。
+ * 优先级：前后都命中的触发词 > 仅前置 > 仅后置 > 默认读音。
+ */
+export function resolvePinyin(text: string, index: number): string {
+  const ch: string = text.charAt(index);
+  const entry: PolyphoneEntry | undefined = DICT.get(ch);
+  if (entry === undefined) {
+    return '';
+  }
+  const beforeStart: number = Math.max(0, index - WINDOW);
+  const before: string = text.substring(beforeStart, index);
+  const afterStart: number = index + 1;
+  const afterEnd: number = Math.min(text.length, index + 1 + WINDOW);
+  const after: string = text.substring(afterStart, afterEnd);
+
+  let onlyBefore: string = '';
+  let onlyAfter: string = '';
+  for (let i = 0; i < entry.triggers.length; i++) {
+    const t: PolyphoneTrigger = entry.triggers[i];
+    const hitBefore: boolean = t.before.length > 0 && endsWithAny(before, t.before);
+    const hitAfter: boolean = t.after.length > 0 && startsWithAny(after, t.after);
+    if (hitBefore && hitAfter) {
+      return t.pinyin;
+    }
+    if (hitBefore && onlyBefore.length === 0) {
+      onlyBefore = t.pinyin;
+    }
+    if (hitAfter && onlyAfter.length === 0) {
+      onlyAfter = t.pinyin;
+    }
+  }
+  if (onlyBefore.length > 0) {
+    return onlyBefore;
+  }
+  if (onlyAfter.length > 0) {
+    return onlyAfter;
+  }
+  return entry.defaultPinyin;
+}
+
+function endsWithAny(text: string, list: string[]): boolean {
+  for (let i = 0; i < list.length; i++) {
+    const kw: string = list[i];
+    if (kw.length <= text.length && text.substring(text.length - kw.length) === kw) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function startsWithAny(text: string, list: string[]): boolean {
+  for (let i = 0; i < list.length; i++) {
+    const kw: string = list[i];
+    if (kw.length <= text.length && text.substring(0, kw.length) === kw) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 给整段文本加上多音字发音标注。
+ * 标注格式：[=pinyin] 紧跟在被标注字符之前，Core Speech Kit 会按标注读音发音。
+ *
+ * 只在"读音与默认读音不同"时才加标注 —— 默认读音本来就是引擎的默认行为，
+ * 无差别标注会让整段文本塞满 [=de] 之类的噪声。
+ */
+export function annotatePolyphones(text: string): string {
+  if (text.length === 0) {
+    return text;
+  }
+  let out: string = '';
+  let changed: boolean = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch: string = text.charAt(i);
+    const entry: PolyphoneEntry | undefined = DICT.get(ch);
+    if (entry !== undefined) {
+      const pinyin: string = resolvePinyin(text, i);
+      if (pinyin.length > 0 && pinyin !== entry.defaultPinyin) {
+        out += '[=' + pinyin + ']';
+        changed = true;
+      }
+    }
+    out += ch;
+  }
+  return changed ? out : text;
+}
+
+/** 词典规模（自测用） */
+export function dictSize(): number {
+  return DICT.size;
+}
