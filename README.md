@@ -5,7 +5,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/platform-Android%20%7C%20HarmonyOS%20NEXT-brightgreen.svg" alt="Platform">
-    <img src="https://img.shields.io/badge/tests-139%20passed-success.svg" alt="139 tests passed">
+    <img src="https://img.shields.io/badge/tests-155%20passed-success.svg" alt="155 tests passed">
     <img src="https://img.shields.io/badge/network-lyrics%20only%20%28optional%29-orange.svg" alt="Network">
   </p>
 </div>
@@ -83,9 +83,9 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| [`tingxiang-v1.9.0.apk`](releases) | ≈ 18.3 MB | 已签名的正式版 APK，手机上直接点开安装 |
-| `tingxiang-android-source-v1.9.0.zip` | ≈ 1.5 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
-| `tingxiang-harmonyos-source-v1.9.0.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开 |
+| [`tingxiang-v1.9.1.apk`](releases) | ≈ 18.3 MB | 已签名的正式版 APK，手机上直接点开安装 |
+| `tingxiang-android-source-v1.9.1.zip` | ≈ 1.5 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
+| `tingxiang-harmonyos-source-v1.9.1.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开 |
 
 两个源码包就是本仓库对应目录的完整拷贝，**不依赖本仓库也能独立打开编译**。
 
@@ -95,7 +95,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 
 ### Android / APK 版（推荐给 HarmonyOS 4.x）
 
-1. 到本仓库的 **[Releases](releases)** 页面下载 `tingxiang-v1.9.0.apk`；
+1. 到本仓库的 **[Releases](releases)** 页面下载 `tingxiang-v1.9.1.apk`；
 2. 把 APK 传到手机（微信文件传输助手 / 数据线 / U 盘都行）；
 3. 在「文件管理」里点这个 APK；
 4. 首次安装会提示「未知来源应用」，按提示允许**文件管理**（或你使用的浏览器）安装；
@@ -104,7 +104,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 用 adb 的话（需要先装 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)）：
 
 ```powershell
-.\adb.exe install -r "tingxiang-v1.9.0.apk"
+.\adb.exe install -r "tingxiang-v1.9.1.apk"
 ```
 
 **直接覆盖安装即可升级**，签名密钥没有变，手机上已有的数据和设置都会保留。
@@ -263,7 +263,7 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 │   │   ├── core/store/       书架 / 设置 / 会话持久化
 │   │   ├── service/          前台服务 + MediaSession
 │   │   └── ui/               Compose 界面
-│   └── app/src/test/         139 项单元测试
+│   └── app/src/test/         155 项单元测试
 ├── tools/                    图标源图与生成脚本
 └── docs/                     交付记录与图片
 ```
@@ -276,15 +276,16 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 .\gradlew.bat :app:testDebugUnitTest
 ```
 
-**139 项全部通过**，覆盖：
+**155 项全部通过**，覆盖：
 
 | 测试类 | 数量 | 覆盖内容 |
 |---|---|---|
 | `TextPipelineTest` | 41 | 断句、多音字、数字读法、归一化 |
 | `ReaderAndPresetTest` | 25 | 段落定位、播音风格、音色匹配 |
 | `SessionRestoreTest` | 17 | 播放状态快照编解码、章内断点定位 |
-| `ParserTest` | 14 | 六种格式解析、编码嗅探 |
+| `PlaybackRulesTest` | 16 | 播完怎么办、上一首 / 下一首切到哪（单曲循环规则） |
 | `LyricsTest` | 18 | LRC 解析、候选打分与匹配 |
+| `ParserTest` | 14 | 六种格式解析、编码嗅探 |
 | `MusicLibraryTest` | 10 | 分组、排序、搜索、去重合并 |
 | `TrackCodecTest` | 8 | 曲库持久化编解码 |
 | `WavCacheTest` | 6 | 合成缓存与完整性校验 |
@@ -310,10 +311,11 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 
 完整的功能演进与修复过程，见 **[docs/交付与版本记录.md](docs/交付与版本记录.md)**。
 
-当前版本 **v1.9.0**（versionCode 26），主要变化：
+当前版本 **v1.9.1**（versionCode 27），主要变化：
 
 | 版本 | 一句话 |
 |---|---|
+| v1.9.1 | 单曲循环修好：播完会接着放，上一首 / 下一首能真正切歌 |
 | v1.9.0 | 歌词搜索修好三个真 bug：QQ 取词接口 404、两个源不互搜、同名翻唱打平 |
 | v1.8.1 | 导入按钮换成「书架＋号」图标，并加上「导入」二字 |
 | v1.8.0 | 按钮全面重做：图标 + 文字 + 淡色底，一眼看出是按钮 |

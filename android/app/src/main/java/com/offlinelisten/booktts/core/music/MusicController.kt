@@ -216,11 +216,27 @@ class MusicController(private val context: Context) {
     }
 
     fun play() {
-        if (_state.value.current == null) return
-        if (_state.value.playing) return
+        val st = _state.value
+        if (st.current == null) return
+        // 状态里写着 playing，**不代表播放器本体还在放**：
+        // 一首播完（单曲循环该重播时）、或者刚出错时，播放器已经停了，
+        // 但状态里的 playing 还停在 true。这时候再点播放必须能重新起播，
+        // 不能被「已经在播了」挡掉 —— 那正是单曲循环播完就停的原因之一。
+        if (st.playing && isPlayerPlaying()) return
         wantPlaying = true
         if (!ensureFocus()) return
         startPlayer()
+    }
+
+    /** 播放器本体是不是真的在放 */
+    private fun isPlayerPlaying(): Boolean {
+        val mp = player ?: return false
+        if (!prepared) return false
+        return try {
+            mp.isPlaying
+        } catch (e: Throwable) {
+            false
+        }
     }
 
     /** 用户主动暂停：彻底放弃音频焦点 */
@@ -236,42 +252,45 @@ class MusicController(private val context: Context) {
         if (_state.value.playing) pause() else play()
     }
 
+    /**
+     * 下一首。
+     *
+     * 单曲循环**也照常切歌** —— 单曲循环管的是「这一首播完怎么办」，
+     * 不是「用户点了下一首要不要换歌」。
+     *
+     * 以前这里在单曲模式下被写死成「重播当前这首」，于是用户点多少次
+     * 下一首都还是同一首歌；而且这首播完时走的也是这条路径，
+     * 结果「播完就停」和「切不了歌」两个毛病是同一个原因。
+     */
     fun next() {
         val st = _state.value
         if (st.queue.isEmpty()) return
-        if (st.repeat == RepeatMode.ONE) {
-            seekTo(0)
-            play()
-            return
-        }
-        val nextIdx = st.index + 1
-        if (nextIdx >= st.queue.size) {
-            if (st.repeat == RepeatMode.ALL) {
-                goToIndex(0)
-            } else {
+        when (val action = PlaybackRules.nextAction(st.index, st.queue.size, st.playMode)) {
+            is NextAction.Switch -> goToIndex(action.index)
+            NextAction.Stop -> {
                 // 队列播完：停在最后一首的结尾
                 _state.value = st.copy(playing = false, positionMs = st.durationMs)
                 onPlayingChanged(false)
                 persistQueue()
             }
-        } else {
-            goToIndex(nextIdx)
         }
     }
 
+    /**
+     * 上一首。
+     *
+     * 单曲循环**也照常切歌**。
+     *
+     * 「播超过 3 秒先回到本曲开头」是播放器的常见习惯，
+     * 但单曲模式下用户按「上一首」就是想换歌，这时再拦一下就会被当成「没反应」，
+     * 所以单曲模式不走这条规则。
+     */
     fun prev() {
         val st = _state.value
         if (st.queue.isEmpty()) return
-        // 播放超过 3 秒时先回到本曲开头（常见播放器习惯）
-        if (st.positionMs > 3_000L) {
-            seekTo(0)
-            return
-        }
-        val prevIdx = st.index - 1
-        if (prevIdx < 0) {
-            if (st.repeat == RepeatMode.ALL) goToIndex(st.queue.size - 1) else goToIndex(0)
-        } else {
-            goToIndex(prevIdx)
+        when (val action = PlaybackRules.prevAction(st.index, st.queue.size, st.playMode, st.positionMs)) {
+            is PrevAction.Switch -> goToIndex(action.index)
+            PrevAction.Restart -> seekTo(0)
         }
     }
 
@@ -316,7 +335,25 @@ class MusicController(private val context: Context) {
             originalQueue.indexOfFirst { it.id == cur?.id }.coerceAtLeast(0)
         }
         _state.value = st.copy(playMode = mode, queue = newQueue, index = newIndex)
+        // 正在放的这首，单曲循环开关也要跟着变
+        applyLooping()
         persistQueue()
+    }
+
+    /**
+     * 让播放器和当前播放模式保持一致（单曲循环时开 isLooping）。
+     *
+     * 切换模式时不用重新准备音频 —— 直接改播放器的循环开关就行，
+     * 正在放的歌不会断。
+     */
+    private fun applyLooping() {
+        val mp = player ?: return
+        val want = _state.value.playMode == PlayMode.ONE
+        try {
+            if (mp.isLooping != want) mp.isLooping = want
+        } catch (e: Throwable) {
+            // 忽略
+        }
     }
 
     // ------------------------------------------------------------------ 歌词
@@ -535,6 +572,9 @@ class MusicController(private val context: Context) {
             player = mp
             mp.setAudioAttributes(audioAttributes)
             mp.setDataSource(appContext, Uri.parse(item.uriString))
+            // 单曲循环交给 MediaPlayer 自己转：播完自动回到开头。
+            // 这样就不用在「播完 → 重新起播」之间抢时序，最稳。
+            mp.isLooping = _state.value.playMode == PlayMode.ONE
             mp.setOnPreparedListener { onPrepared(it) }
             mp.setOnCompletionListener { onCompletion() }
             mp.setOnErrorListener { _, _, _ -> onError(); true }
@@ -564,8 +604,45 @@ class MusicController(private val context: Context) {
         if (wantPlaying && ensureFocus()) startPlayer()
     }
 
+    /**
+     * 一首播完了。
+     *
+     * 单曲循环 → 重播这一首；其它模式 → 下一首。
+     *
+     * 以前这里直接调 `next()`，而 `next()` 在单曲模式下被写死成「重播当前这首」，
+     * 于是「播完要不要继续」和「用户点下一首」挤在同一条路上互相打架。
+     * 现在分开走：播完看 [PlaybackRules.endAction]，用户切歌看 [next] / [prev]。
+     */
     private fun onCompletion() {
-        next()
+        when (PlaybackRules.endAction(_state.value.playMode)) {
+            EndAction.REPEAT_CURRENT -> repeatCurrent()
+            EndAction.ADVANCE -> next()
+        }
+    }
+
+    /**
+     * 单曲循环：把当前这首从头再放一遍。
+     *
+     * 正常情况下 MediaPlayer 的 `isLooping` 会自己转回去，
+     * 这段是兜底 —— 有些机型 / 某些格式下 `isLooping` 不一定生效，
+     * 播完就静默停住了，这里手动把它拉起来。
+     */
+    private fun repeatCurrent() {
+        val mp = player
+        if (mp != null && prepared) {
+            try {
+                mp.seekTo(0)
+                mp.start()
+            } catch (e: Throwable) {
+                // 忽略：下面的状态照样更新
+            }
+            _state.value = _state.value.copy(positionMs = 0)
+            onPlayingChanged(true)
+        } else {
+            // 播放器已经没了（刚出错、刚切走）：重新准备这一首
+            wantPlaying = true
+            prepareCurrent(0)
+        }
     }
 
     private fun onError() {

@@ -15,9 +15,9 @@
 
 ## 一、直接安装（推荐）
 
-1. 把 `tingxiang-v1.9.0.apk` 传到手机（微信文件传输助手 / 数据线 / U 盘都行）。
+1. 把 `tingxiang-v1.9.1.apk` 传到手机（微信文件传输助手 / 数据线 / U 盘都行）。
    > GitHub Release 里的资产名必须是纯 ASCII —— GitHub 会自动剥掉中文，
-   > 所以 APK 在 Releases 上叫 `tingxiang-v1.9.0.apk`（应用在桌面上仍然叫「听享」）。
+   > 所以 APK 在 Releases 上叫 `tingxiang-v1.9.1.apk`（应用在桌面上仍然叫「听享」）。
 2. 在手机的「文件管理」里点这个 APK。
 3. 首次安装会提示「未知来源应用」，按提示允许**文件管理**（或你使用的浏览器）安装应用即可。
 4. 如果 HarmonyOS 提示「纯净模式」或「应用风险」，按提示选择「继续安装」。
@@ -47,7 +47,7 @@
 ```powershell
 # 在 platform-tools 目录下
 .\adb.exe devices
-.\adb.exe install -r "tingxiang-v1.9.0.apk"
+.\adb.exe install -r "tingxiang-v1.9.1.apk"
 ```
 
 ---
@@ -272,6 +272,49 @@ v1.2.0 的处理：
 支持的 LRC 变体：`[mm:ss]` / `[mm:ss.xx]` / `[mm:ss.xxx]`、一行多个时间戳、
 `[ti:] [ar:] [al:] [by:] [offset:]` 元信息、增强 LRC 的逐字时间戳 `<00:12.34>`（会被丢掉）。
 没有时间戳的纯文本也能显示，只是不会滚动高亮。
+
+### v1.9.1 更新了什么
+
+**单曲循环修好了两个毛病**
+
+用「单曲」模式（播放模式按钮：随机 / 单曲 / 列表）时有两个问题：
+
+1. **一首播完就停了**，没有继续放；
+2. **上一首 / 下一首切不动**，点完还是当前这首。
+
+两个毛病其实是**同一个原因**：「这一首播完了怎么办」和「用户手动想换歌」
+在代码里挤在了同一条路上：
+
+- 一首播完了 → 调 `next()`
+- 而 `next()` 在单曲模式下被写死成「重播当前这首」
+
+于是播完想重播，重播的逻辑和「用户点了下一首」共用一条路；
+用户点「下一首」时走的也是这条路 —— 结果怎么点都是当前这首。
+更糟的是重播时 `play()` 看到状态里的 `playing` 还是 true 就直接返回了，
+播放器根本没被重新拉起来，于是**播完就静默停住**。
+
+改动：
+
+- **把两件事拆开**：
+  - 「一首播完」看播放模式 —— 单曲循环重播这一首，其它模式进下一首；
+  - 「用户手动上一首 / 下一首」**一律切到另一首歌**，单曲循环也不例外。
+- **单曲循环交给 MediaPlayer 自己转**（`isLooping`）：播完自动回到开头，
+  不用在「播完 → 重新起播」之间抢时序，最稳。
+  另外留了一条兜底：万一某些机型 / 某些格式下 `isLooping` 不生效，
+  播完会被手动拉起来，不会静默停住。
+- **「上一首」的 3 秒规则在单曲模式下让位**：
+  播超过 3 秒时按「上一首」先回到本曲开头，是播放器的常见习惯；
+  但单曲模式下用户按「上一首」就是想换歌，这时不再拦。
+- **队列两端**：单曲循环和列表循环一样，走到头就绕回另一头，
+  队列始终能一直放下去。
+- **坏文件不再卡死**：单曲模式下某首歌播不了会跳过它继续下一首，
+  而不是一直重播这首坏文件。
+- 「已经在播就别再起播」的判断改成看**播放器本体**在不在放，
+  而不是只看状态里的标志位 —— 两者不同步时（比如刚播完），
+  再点播放能正常重新起播。
+
+新增 `PlaybackRules`（纯逻辑，不碰 MediaPlayer）+ 16 项单元测试，
+把上面每一条规则都钉死。测试总数 139 → 155。
 
 ### v1.9.0 更新了什么
 
@@ -888,7 +931,7 @@ android/
 │     │     ├─ SettingsScreen.kt   设置（播音风格 / 音色 / 拟人化开关）
 │     │     └─ MainViewModel.kt    界面与控制器之间的桥
 │     └─ res/                    图标（耳机+书+音符）、主题、字符串
-│  └─ src/test/                134 项单元测试
+│  └─ src/test/                155 项单元测试
 └─ ../android-toolchain/          便携工具链（JDK 17 + SDK 34 + Gradle 8.7）
 ```
 
@@ -918,9 +961,9 @@ powershell -ExecutionPolicy Bypass -File .\build-apk.ps1 -Task assembleDebug
 | 项目 | 结果 |
 |---|---|
 | `assembleRelease` | **BUILD SUCCESSFUL**，产物 `app/build/outputs/apk/release/app-release.apk` |
-| 版本 | v1.9.0（versionCode 26） |
+| 版本 | v1.9.1（versionCode 27） |
 | APK 大小 | 18.32 MB（release）／23.79 MB（debug） |
-| SHA-256 | `1F8D6A0F92A6CE224109ED541EFB2631A635971BFB556484BBA6A48D7DA1D8FA` |
+| SHA-256 | `7F15CF0F200EAEBFAAE03948043E146E5BD016D615C5AED007724AD7D438E459` |
 | 签名 | APK Signature Scheme **v2**，证书 `CN=OfflineListen, O=OfflineListen, C=CN`，RSA 2048，SHA-256 `2ce0c623…9218` |
 | package | `com.offlinelisten.booktts` |
 | minSdk / targetSdk | 26 / 34 |
@@ -958,10 +1001,10 @@ uses-permission: android.permission.READ_EXTERNAL_STORAGE   (maxSdkVersion=32)
 APK 内还打包了 PdfBox-Android 的 114 个字体/CMap 资源（`assets/com/tom_roush/fontbox/...`），
 中文 PDF 的 ToUnicode 映射在离线状态下同样可用。
 
-### 单元测试：134 项全部通过
+### 单元测试：155 项全部通过
 
 ```
-gradle :app:testDebugUnitTest     →  BUILD SUCCESSFUL, 134 tests, 0 failed
+gradle :app:testDebugUnitTest     →  BUILD SUCCESSFUL, 155 tests, 0 failed
 ```
 
 - `TextPipelineTest`（41 项）：数字读法（`2024年→二零二四年`、`10:30→十点三十分`、
@@ -975,11 +1018,17 @@ gradle :app:testDebugUnitTest     →  BUILD SUCCESSFUL, 134 tests, 0 failed
 - `ParserTest`（14 项）：现场构造 EPUB3（nav 目录）、EPUB2（NCX 回退）、DOCX、FB2、GBK 编码 TXT
   样本，验证真的能解析出书名/作者/章节/正文；格式嗅探；损坏输入、截断 EPUB、PDF 未初始化
   都不抛异常
-- `LyricsTest`（13 项）：LRC 解析（`[mm:ss]` / `[mm:ss.xx]` / `[mm:ss.xxx]`、
+- `LyricsTest`（18 项）：LRC 解析（`[mm:ss]` / `[mm:ss.xx]` / `[mm:ss.xxx]`、
   一行多个时间戳、元信息被跳过而 `[offset:]` 被采纳、逐字时间戳 `<00:12.34>` 被丢掉、
   乱序时间戳会排好）、纯文本歌词当成无时间歌词显示、
   **按播放位置二分找到该高亮的那一行、偏移量让高亮提前或延后**、
   写回 LRC 再解析内容不变、候选里挑出最像的一首（歌名带括号后缀也能匹配）
+- `PlaybackRulesTest`（16 项）：**单曲循环时一首播完要重播这一首**（不能停）、
+  **单曲循环时点「下一首」要切到下一首而不是重播当前**、
+  **单曲循环时点「上一首」要切到上一首**（即便已播超过 3 秒也不拦）、
+  单曲循环走到队尾 / 队首会绕回另一头、列表循环到队尾绕回队首、
+  随机播到队尾停下来、队列只有一首歌时的行为、
+  列表循环播超过 3 秒按「上一首」先回到本曲开头
 - `ReaderAndPresetTest`（25 项）：段落序号连续且可定位（阅读模式「点哪读哪」的基础）、
   章节标题不占用正文段落号、噪声行与空行被跳过、九种播音风格齐全且参数在合法区间、
   音色名性别判断（微软 / 华为 / 讯飞 / 汉字音名，`female` 不被误判成男声、`mandarin` 不被误判成男声、

@@ -104,6 +104,20 @@ enum class PlayMode {
             ONE -> "单曲"
             ALL -> "列表"
         }
+
+    /**
+     * 这个模式对应的循环方式。
+     *
+     * 放在 [PlayMode] 上而不是只放在 [MusicState] 里，是为了让它成为
+     * **唯一**的来源 —— 播放规则（见 [PlaybackRules]）直接用它判断，
+     * 不用再从状态里绕一圈推导，避免两处各推一份、互相打架。
+     */
+    val repeat: RepeatMode
+        get() = when (this) {
+            SHUFFLE -> RepeatMode.OFF
+            ONE -> RepeatMode.ONE
+            ALL -> RepeatMode.ALL
+        }
 }
 
 /** 音乐播放器状态 */
@@ -145,11 +159,7 @@ data class MusicState(
 
     /** 循环模式（由播放模式推导；随机播放时不循环） */
     val repeat: RepeatMode
-        get() = when (playMode) {
-            PlayMode.SHUFFLE -> RepeatMode.OFF
-            PlayMode.ONE -> RepeatMode.ONE
-            PlayMode.ALL -> RepeatMode.ALL
-        }
+        get() = playMode.repeat
 }
 
 /** 专辑分组 */
