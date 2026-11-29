@@ -19,7 +19,7 @@ android-toolchain/
 !android/app/src/main/res/**/*.zip
 
 # ---- 其他项目的临时工作目录（与本仓库无关）----
-bishan_work/
+*_work/
 
 # ---- 系统垃圾 ----
 .DS_Store
