@@ -58,6 +58,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.offlinelisten.booktts.core.music.MusicState
 import com.offlinelisten.booktts.core.store.Book
+import com.offlinelisten.booktts.core.store.orderShelf
+import com.offlinelisten.booktts.core.store.readPercent
 
 /**
  * 书架界面。
@@ -85,6 +87,10 @@ fun BookshelfScreen(
     val state by vm.playerState.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     var pendingDelete by remember { mutableStateOf<Book?>(null) }
+
+    // 正在听的那本排在最上面：用户回到书架第一眼要看到的是它，
+    // 而不是碰巧最近导入的那本。
+    val shelf = orderShelf(books, state.bookId)
 
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -220,10 +226,10 @@ fun BookshelfScreen(
                         ),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(books, key = { it.id }) { book ->
+                        items(shelf, key = { it.id }) { book ->
                             BookRow(
                                 book = book,
-                                playing = state.bookId == book.id && state.playing,
+                                current = state.bookId == book.id,
                                 onClick = { onOpenBook(book) },
                                 onDelete = { pendingDelete = book }
                             )
@@ -312,13 +318,14 @@ private fun EmptyShelf(busy: Boolean, onImport: () -> Unit) {
 @Composable
 private fun BookRow(
     book: Book,
-    playing: Boolean,
+    current: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val percent = book.readPercent()
     Surface(
         shape = RoundedCornerShape(12.dp),
-        tonalElevation = if (playing) 3.dp else 1.dp,
+        tonalElevation = if (current) 3.dp else 1.dp,
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -332,13 +339,22 @@ private fun BookRow(
             BookCover(book.coverPath, 56.dp)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(
-                    book.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        book.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        // fill = false：标题短的时候别占满整行，
+                        // 否则「正在听」标签会被挤到最右边，跟书名分了家
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (current) {
+                        Spacer(Modifier.width(6.dp))
+                        CurrentBadge()
+                    }
+                }
                 if (book.author.isNotBlank()) {
                     Text(
                         book.author,
@@ -357,9 +373,19 @@ private fun BookRow(
                 if (book.lastReadChapter > 0 || book.finished) {
                     Spacer(Modifier.height(4.dp))
                     LinearProgressIndicator(
-                        progress = { if (book.finished) 1f else (book.lastReadChapter + 1f) / (book.chapterCount + 1f) },
+                        // 按真实字数算，而不是按章节数粗估
+                        progress = { percent / 100f },
                         modifier = Modifier.fillMaxWidth().height(3.dp)
                     )
+                    // 「已读 0%」没什么信息量，书架上一排这种反而成了噪音
+                    if (percent > 0 || book.finished) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            if (book.finished) "已读完" else "已读 $percent%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
             IconButton(onClick = onDelete) {
@@ -370,5 +396,26 @@ private fun BookRow(
                 )
             }
         }
+    }
+}
+
+/**
+ * 「正在听」的小标签。
+ *
+ * 用主题色的淡底而不是实色：书架上一眼要认出的是书名，
+ * 标签只要点一下视线就行。
+ */
+@Composable
+private fun CurrentBadge() {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+        contentColor = MaterialTheme.colorScheme.primary
+    ) {
+        Text(
+            "正在听",
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+        )
     }
 }

@@ -115,6 +115,9 @@ class PlaybackService : Service() {
         mediaSession?.setActive(false)
         mediaSession?.release()
         mediaSession = null
+        // 服务没了，控制器那边的「服务已启动」标志要复位，
+        // 否则下一次播放会因为标志还挂着而拉不起前台服务（息屏/切后台后必停的元凶）。
+        controller?.onServiceStopped()
         super.onDestroy()
     }
 

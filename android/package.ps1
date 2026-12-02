@@ -2,7 +2,7 @@
   Package deliverables.
 
   Produces (in the workspace root):
-    offlinelisten-v1.9.1.apk        the signed release APK
+    offlinelisten-v1.10.0.apk        the signed release APK
     Mate70OfflineListen-Android-source.zip   the Android source code
 
   NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads .ps1 as ANSI
@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $apkSrc = Join-Path $root 'app\build\outputs\apk\release\app-release.apk'
-$apkOut = Join-Path $OutDir 'offlinelisten-v1.9.1.apk'
+$apkOut = Join-Path $OutDir 'offlinelisten-v1.10.0.apk'
 $zipOut = Join-Path $OutDir 'Mate70OfflineListen-Android-source.zip'
 
 if (-not (Test-Path $apkSrc)) {
@@ -66,6 +66,25 @@ if (Test-Path $iconTools) {
 Get-ChildItem -LiteralPath $staging -Recurse -Directory -Force |
     Where-Object { $_.Name -in @('build', '.gradle', '.idea', 'captures', 'externalNativeBuild') } |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+
+# The neural-voice runtime (52 MB AAR) and the acoustic model (40 MB) are
+# third-party binaries and are NOT put in the source package -- otherwise it
+# would balloon past 90 MB. tools/fetch-neural-assets.ps1 pulls them back.
+$aarInStage = Join-Path $staging 'app\libs'
+if (Test-Path $aarInStage) {
+    Get-ChildItem -LiteralPath $aarInStage -File -Filter '*.aar' |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+}
+$modelInStage = Join-Path $staging 'app\src\main\assets\tts'
+if (Test-Path $modelInStage) {
+    Remove-Item -LiteralPath $modelInStage -Recurse -Force -ErrorAction SilentlyContinue
+}
+$fetchScript = Join-Path (Split-Path -Parent $root) 'tools\fetch-neural-assets.ps1'
+if (Test-Path $fetchScript) {
+    $dst = Join-Path $staging 'tools'
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    Copy-Item -LiteralPath $fetchScript -Destination $dst -Force
+}
 
 # NOTE: do not use Get-ChildItem -Include together with -LiteralPath here --
 # on PowerShell 5.1 that combination matches every file and wipes the staging copy.

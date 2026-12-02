@@ -18,6 +18,10 @@ android-toolchain/
 *.zip
 !android/app/src/main/res/**/*.zip
 
+# ---- 内置神经语音的第三方二进制（约 92 MB，用 tools/fetch-neural-assets.ps1 取回）----
+android/app/libs/*.aar
+android/app/src/main/assets/tts/
+
 # ---- 其他项目的临时工作目录（与本仓库无关）----
 *_work/
 

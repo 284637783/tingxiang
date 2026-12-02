@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.offlinelisten.booktts.core.player.PlayerController
 import com.offlinelisten.booktts.core.tts.VoiceGender
 import com.offlinelisten.booktts.core.tts.VoiceInfo
 import com.offlinelisten.booktts.core.tts.VoiceMatcher
@@ -156,11 +157,17 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                     Text(
                         "这个引擎里没有男声音色。所谓「男播音员」只能是把女声压低来模拟 —— " +
                             "听起来仍然是女声。真正的男声只能来自：换一个多音色的引擎" +
-                            "（讯飞语记 / 讯飞有声），或者给内置的语音模型。",
+                            "（讯飞语记 / 讯飞有声），或者用内置的神经语音。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
                 }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "内置神经语音：${diag.neuralStatus.ifBlank { "未加载" }}" +
+                        "（含 ${diag.neuralMaleVoices} 个男声）",
+                    style = MaterialTheme.typography.bodySmall
+                )
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(onClick = {
                     val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
@@ -338,9 +345,13 @@ private fun EnginePicker(vm: MainViewModel) {
     val saved = vm.settings().enginePackage
     var expanded by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
-    val label = engines.firstOrNull { it.packageName == saved }?.label
-        ?: engines.firstOrNull { it.isDefault }?.label
-        ?: "系统默认"
+    val label = if (saved == PlayerController.NEURAL_ENGINE) {
+        "内置神经语音（离线）"
+    } else {
+        engines.firstOrNull { it.packageName == saved }?.label
+            ?: engines.firstOrNull { it.isDefault }?.label
+            ?: "系统默认"
+    }
 
     Column(Modifier.fillMaxWidth()) {
         Row(
@@ -376,6 +387,25 @@ private fun EnginePicker(vm: MainViewModel) {
                     expanded = false
                 }
             )
+            // 内置神经语音：手机系统引擎里没有男声时，这是唯一能给出真正男声的办法
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        "内置神经语音（离线）\n" +
+                            if (vm.neuralReady()) "174 个说话人，含真正的男声" else vm.neuralStatus()
+                    )
+                },
+                onClick = {
+                    vm.switchEngine(PlayerController.NEURAL_ENGINE) { ok ->
+                        message = if (ok) {
+                            "已切换到内置神经语音，音色已按播音风格重新挑选"
+                        } else {
+                            "切换失败：${vm.neuralStatus()}"
+                        }
+                    }
+                    expanded = false
+                }
+            )
             engines.forEach { e ->
                 DropdownMenuItem(
                     text = {
@@ -400,6 +430,12 @@ private fun EnginePicker(vm: MainViewModel) {
         Text(
             "手机里装了讯飞语记、讯飞有声等第三方语音引擎时，可以在这里直接选用它们的音色 —— " +
                 "京东读书的离线朗读走的也是同一条路。",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "内置神经语音：${vm.neuralStatus()}",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

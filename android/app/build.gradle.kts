@@ -11,8 +11,14 @@ android {
         applicationId = "com.offlinelisten.booktts"
         minSdk = 26
         targetSdk = 34
-        versionCode = 27
-        versionName = "1.9.1"
+        versionCode = 28
+        versionName = "1.10.0"
+
+        ndk {
+            // 只保留 ARM 架构。神经语音的原生库每个架构都要 20MB 以上，
+            // x86/x86_64 只有模拟器用得上，装进 APK 太占地方。
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -64,6 +70,17 @@ android {
     }
 }
 
+// 内置神经语音的运行时（AAR）里有 Java 类 + JNI 库 + onnxruntime，
+// 是第三方二进制，不进 git 仓库（52 MB）。用 tools/fetch-neural-assets.ps1 取回，
+// 声学模型也一样。缺了它时给一句清楚的提示，而不是一堆看不懂的依赖错误。
+val sherpaAar = file("libs/sherpa-onnx-2.0.3.aar")
+if (!sherpaAar.exists()) {
+    throw GradleException(
+        "缺少 libs/sherpa-onnx-2.0.3.aar（内置神经语音的运行时）。" +
+            "请先运行 tools/fetch-neural-assets.ps1，从 sherpa-onnx 官方发布取回它和声学模型。"
+    )
+}
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))
     implementation("androidx.core:core-ktx:1.13.1")
@@ -83,6 +100,10 @@ dependencies {
     // PDF 解析：成熟库，正确处理中文 ToUnicode CMap
     // 注意 Maven 坐标 groupId 是 com.tom-roush（连字符），Java 包名才是 com.tom_roush.*（下划线）
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+
+    // 内置神经语音（离线）：sherpa-onnx 的 Android 运行时。
+    // 这是「真正的男声」的来源 —— 手机系统引擎基本只带女声。
+    implementation(files("libs/sherpa-onnx-2.0.3.aar"))
 
     testImplementation("junit:junit:4.13.2")
 }

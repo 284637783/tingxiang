@@ -80,6 +80,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 系统里可用的语音引擎（含讯飞语记等第三方引擎） */
     fun ttsEngines(): List<TtsEngineInfo> = controller.availableEngines()
 
+    /** 内置神经语音（离线）的状态文案 */
+    fun neuralStatus(): String = controller.neuralStatus()
+
+    /** 内置神经语音是否已经就绪 */
+    fun neuralReady(): Boolean = controller.neuralReady()
+
     /** 切换语音引擎；空字符串表示回到系统默认引擎。引擎重建是异步的，结果走回调 */
     fun switchEngine(packageName: String, onDone: (Boolean) -> Unit) {
         controller.switchEngine(packageName, onDone)

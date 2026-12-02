@@ -21,6 +21,7 @@ import com.offlinelisten.booktts.core.text.TextPipeline
 import com.offlinelisten.booktts.core.text.Utterance
 import com.offlinelisten.booktts.core.text.UtteranceKind
 import com.offlinelisten.booktts.core.text.VoiceProfile
+import com.offlinelisten.booktts.core.tts.NeuralSpeakers
 import com.offlinelisten.booktts.core.tts.TtsEngine
 import com.offlinelisten.booktts.core.tts.TtsEngineInfo
 import com.offlinelisten.booktts.core.tts.TtsEngines
@@ -64,6 +65,10 @@ data class EngineDiagnostics(
     val femaleVoices: Int,
     /** 中文音色里性别认不出来的数量 */
     val unknownVoices: Int,
+    /** 内置神经语音（离线）的状态 */
+    val neuralStatus: String = "",
+    /** 内置神经语音里的男声数量 */
+    val neuralMaleVoices: Int = 0,
 )
 
 /** 播放器对外状态 */
@@ -115,6 +120,13 @@ class PlayerController(private val context: Context) {
         @Volatile
         private var instance: PlayerController? = null
 
+        /**
+         * 内置神经语音在「语音引擎」列表里的标识。
+         *
+         * 它不是真实的包名，所以用一个不会和任何系统包名撞上的特殊值。
+         */
+        const val NEURAL_ENGINE = "__neural__"
+
         /** 试听用的样例文本：短、带标点，能听出音色和断句 */
         private const val PREVIEW_TEXT =
             "夜色温柔，窗外的雨声淅淅沥沥。她合上书，轻轻叹了口气，嘴角浮起一丝笑意。"
@@ -163,6 +175,62 @@ class PlayerController(private val context: Context) {
     private var sleepRunnable: Runnable? = null
     private var progressSaveCounter = 0
 
+    // ---------------------------------------------------------------- 看门狗
+
+    /**
+     * 上一次有实质进展的时刻（合成完成 / 起播 / 播完一条）。
+     *
+     * 看门狗靠它判断「卡了多久」。用墙上时钟而不是 uptime 是因为
+     * 这里只需要相对间隔，手机改时区也不影响判断。
+     */
+    private var lastProgressAt = 0L
+
+    /** 刚换章的时刻，用于给引擎一点缓冲 */
+    private var chapterLoadedAt = 0L
+
+    /** 同一句连续卡死的次数；超过上限就跳过它，别在一句上死磕 */
+    private var stallCount = 0
+
+    /** 同一句最多允许连续卡死几次 */
+    private val maxStallRetry = 3
+
+    /**
+     * 当前这一条朗读单元对应的合成任务 id。
+     *
+     * 为什么单独记一份：`loadChapter()` / `stopSpeaking()` 会把合成任务表整个清空，
+     * 等引擎把旧任务回调回来时就查不到「它原本属于哪一条」了。
+     * 查不到就不知道该不该复位状态位 —— 于是 `speaking` 一直是 true，
+     * `pump()` 每次都在第一行直接返回，听书就永久卡住。
+     * 这里留一份「当前这条的在途任务」，回调对不上时就能认出来。
+     */
+    private var currentSynthId: String? = null
+
+    /**
+     * 上一次检查时播放器是不是在播。
+     *
+     * 用来发现「正播着突然停了」：音频焦点被抢走时 MediaPlayer 会被悄悄暂停，
+     * 完成回调不会再触发，状态机会一直停在「正在朗读」。
+     */
+    private var lastObservedPlaying = false
+
+    /** 看门狗定时器是否已经在跑（避免重复启动） */
+    private var watchdogStarted = false
+
+    /**
+     * 看门狗定时器。
+     *
+     * 播放链路里有好几条「停了但没人恢复」的路（引擎吞任务、播放器报错被吞掉……），
+     * 逐条修之外还得有一双眼睛兜底 —— 万一还有没发现的路，也得能自己爬出来。
+     * 判定逻辑见 [PlaybackWatchdog]。
+     */
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            if (!watchdogStarted) return
+            main.postDelayed(this, PlaybackWatchdog.CHECK_INTERVAL_MS)
+            checkWatchdog()
+        }
+    }
+
     // ---------------------------------------------------------------- 合成队列
 
     /**
@@ -185,8 +253,11 @@ class PlayerController(private val context: Context) {
      * 合成一段文字要几百毫秒到几秒，如果等播完上一段才开始合成下一段，
      * 段落之间就会出现一段明显的空白 —— 这正是「断句一顿一顿」的另一半原因。
      * 提前把后面几条排进引擎队列，这段等待就被当前段落的朗读时间盖住了。
+     *
+     * 内置神经语音比系统引擎慢（要真跑一次推理），所以多预合成一条，
+     * 免得段落之间露出等待。
      */
-    private val prefetchCount = 2
+    private val prefetchCount: Int get() = if (tts.usingNeural) 3 else 2
 
     init {
         tts.onUtteranceDone = { id -> onEngineDone(id) }
@@ -229,7 +300,10 @@ class PlayerController(private val context: Context) {
                     )
                     // 上次选了别的语音引擎（讯飞语记之类），这里恢复回来
                     val savedEngine = settings.enginePackage
-                    if (savedEngine.isNotEmpty() && savedEngine != tts.engineLabel) {
+                    if (savedEngine == NEURAL_ENGINE) {
+                        // 上次用的是内置神经语音
+                        switchToNeuralEngine { }
+                    } else if (savedEngine.isNotEmpty() && savedEngine != tts.engineLabel) {
                         tts.switchEngine(savedEngine) { ok ->
                             if (ok) {
                                 settings.voicePinned = false
@@ -247,6 +321,9 @@ class PlayerController(private val context: Context) {
             }
         }
         restoreSession()
+        // 内置神经语音在后台准备（解压模型 + 初始化推理引擎）。
+        // 系统引擎里没有男声时，这是「男播音员」能给出真正男声的唯一途径。
+        prepareNeural()
     }
 
     // ---------------------------------------------------------------- 会话恢复
@@ -289,6 +366,7 @@ class PlayerController(private val context: Context) {
                 if (book?.id != target.id) return@post
                 parsedCache[target.id] = parsed
                 chapters = parsed.chapters
+                ensureChapterOffsets(target, parsed)
                 loadChapter(snap.chapterIndex, snap.charDone)
                 _state.value = _state.value.copy(chapterCount = parsed.chapters.size)
             }
@@ -314,6 +392,29 @@ class PlayerController(private val context: Context) {
         )
     }
 
+    /**
+     * 把解析出来的章节字数偏移补写回书架。
+     *
+     * 导入的时候就会算好这份数据，但**升级前就已经在书架上的老书**没有它，
+     * 只能按章节数粗估已读百分比。第一次打开时用解析结果补上，
+     * 之后书架上的「已读 N%」才是准的。
+     */
+    private fun ensureChapterOffsets(target: Book, parsed: ParsedBook) {
+        try {
+            if (parsed.chapters.isEmpty()) return
+            if (target.chapterCharOffsets.size == parsed.chapters.size) return
+            val offsets = ArrayList<Int>(parsed.chapters.size)
+            var acc = 0
+            for (ch in parsed.chapters) {
+                offsets.add(acc)
+                acc += ch.charCount
+            }
+            library.updateChapterOffsets(target.id, offsets)
+        } catch (e: Throwable) {
+            // 补不上也不影响阅读
+        }
+    }
+
     // ---------------------------------------------------------------- 对外 API
 
     fun library(): LibraryStore = library
@@ -335,6 +436,7 @@ class PlayerController(private val context: Context) {
      */
     fun closeBook() {
         stopSpeaking()
+        stopWatchdog()
         book = null
         chapters = emptyList()
         paragraphs = emptyList()
@@ -408,6 +510,7 @@ class PlayerController(private val context: Context) {
                 }
                 parsedCache[target.id] = parsed
                 chapters = parsed.chapters
+                ensureChapterOffsets(target, parsed)
                 loadChapter(chapterIndex, startChar)
                 _state.value = _state.value.copy(loading = false, chapterCount = parsed.chapters.size)
                 // 书刚打开就先存一份会话，下次打开应用能直接还原
@@ -448,11 +551,15 @@ class PlayerController(private val context: Context) {
         com.offlinelisten.booktts.core.music.MusicController.peek()?.pause()
         _state.value = _state.value.copy(playing = true, error = "")
         startService()
+        // 每次开播都重新拉起前台服务（哪怕它已经在跑），
+        // 同时把看门狗点上 —— 息屏、切后台被系统回收后能有条路自己爬回来。
+        startWatchdog()
         pump()
     }
 
     fun pause() {
         _state.value = _state.value.copy(playing = false)
+        stopWatchdog()
         stopSpeaking()
     }
 
@@ -510,10 +617,56 @@ class PlayerController(private val context: Context) {
             val g = VoiceGender.fromKey(key) ?: continue
             declared[name] = g
         }
-        return VoiceMatcher.withDeclaredGenders(
+        val system = VoiceMatcher.withDeclaredGenders(
             tts.availableVoices.map { VoiceMatcher.describe(it) },
             declared
         )
+        return system + neuralVoiceInfos()
+    }
+
+    /**
+     * 内置神经语音的音色描述。
+     *
+     * 只列**精选**的一批（12 个男声 + 12 个女声）：模型里一共 174 个说话人，
+     * 全列出来会把设置页的音色列表淹没，挑选用到的也是这一批。
+     *
+     * 音质标成 [VoiceQuality.NORMAL]：内置模型是 8kHz，电话音质，
+     * 不该在排序里压过手机自带的引擎音色 —— 只有在系统引擎**没有**对应性别时
+     * 才会被挑中（比如用户要的男声）。
+     */
+    private fun neuralVoiceInfos(): List<VoiceInfo> {
+        if (!tts.neuralAvailable) return emptyList()
+        return tts.neuralVoiceNames().map { name ->
+            val sid = NeuralSpeakers.sidOf(name) ?: 0
+            VoiceInfo(
+                name = name,
+                language = "zh",
+                quality = VoiceQuality.NORMAL,
+                requiresNetwork = false,
+                gender = NeuralSpeakers.gender(sid)
+            )
+        }
+    }
+
+    /**
+     * 在后台准备内置神经语音。
+     *
+     * 模型有几十兆，解压和初始化都要几秒，所以后台做，做完再回来重挑音色 ——
+     * 系统引擎里没有男声时，这一步之后「男播音员」就能挑到真正的男声了。
+     */
+    private fun prepareNeural() {
+        tts.prepareNeural { ok ->
+            if (!ok) return@prepareNeural
+            val preset = VoicePresets.byId(settings.presetId)
+            val (hint, pitch) = applyPresetVoice(preset)
+            if (hint.isNotBlank()) {
+                _state.value = _state.value.copy(voiceHint = hint)
+            }
+            _state.value = _state.value.copy(
+                voiceName = tts.actualVoiceName.ifBlank { tts.voiceId },
+                pitch = pitch
+            )
+        }
     }
 
     /**
@@ -568,7 +721,13 @@ class PlayerController(private val context: Context) {
         _state.value = _state.value.copy(
             voiceName = tts.actualVoiceName.ifBlank { tts.voiceId }
         )
-        return VoiceMatcher.hintFor(preset, pick) to pitch
+        // 挑到内置神经音色时说明一下：用户能知道声音为什么变了、还是不是离线
+        val hint = if (pick.voice != null && NeuralSpeakers.isNeuralVoice(pick.voice.name)) {
+            "已改用内置神经语音「${pick.voice.name}」，完全离线运行。"
+        } else {
+            VoiceMatcher.hintFor(preset, pick)
+        }
+        return hint to pitch
     }
 
     /** 切换播音风格预设：音调 / 语速 / 音量 + 自动挑选匹配的引擎音色 */
@@ -612,6 +771,11 @@ class PlayerController(private val context: Context) {
      * 引擎重建是异步的，结果通过 [onDone] 回调返回（主线程）。
      */
     fun switchEngine(packageName: String, onDone: (Boolean) -> Unit) {
+        // 内置神经语音不是系统引擎，走自己的路
+        if (packageName == NEURAL_ENGINE) {
+            switchToNeuralEngine(onDone)
+            return
+        }
         // 换引擎要重新合成缓存里的音频，先把当前的停下来
         val wasPlaying = _state.value.playing
         stopSpeaking()
@@ -654,6 +818,59 @@ class PlayerController(private val context: Context) {
     /** 系统里可用的语音引擎列表 */
     fun availableEngines(): List<TtsEngineInfo> = tts.availableEngines
 
+    /**
+     * 切到内置神经语音。
+     *
+     * 按当前播音风格挑一个对应性别的说话人：
+     * 选「男播音员」就给真正的男声，选「女播音员」就给女声。
+     */
+    private fun switchToNeuralEngine(onDone: (Boolean) -> Unit) {
+        val wasPlaying = _state.value.playing
+        stopSpeaking()
+        tts.prepareNeural { ok ->
+            main.post {
+                if (!ok) {
+                    _state.value = _state.value.copy(error = tts.neuralStatus)
+                    onDone(false)
+                    return@post
+                }
+                val preset = VoicePresets.byId(settings.presetId)
+                val sid = when (preset.gender) {
+                    VoiceGender.MALE -> NeuralSpeakers.pickMale()
+                    VoiceGender.FEMALE -> NeuralSpeakers.pickFemale()
+                    VoiceGender.NEUTRAL -> NeuralSpeakers.pickFemale()
+                }
+                val name = NeuralSpeakers.voiceName(sid)
+                if (!tts.selectVoice(name)) {
+                    _state.value = _state.value.copy(error = tts.voiceSwitchError.ifBlank { "切换失败" })
+                    onDone(false)
+                    return@post
+                }
+                settings.enginePackage = NEURAL_ENGINE
+                // 不固定音色：之后换播音风格时，性别对不上的话还得能自动换
+                settings.voicePinned = false
+                settings.voiceId = name
+                settings.voiceGender = "auto"
+                val (hint, pitch) = applyPresetVoice(preset)
+                settings.pitch = pitch
+                _state.value = _state.value.copy(
+                    ttsMessage = "内置神经语音（离线）",
+                    voiceHint = hint,
+                    pitch = pitch,
+                    error = ""
+                )
+                if (wasPlaying) pump()
+                onDone(true)
+            }
+        }
+    }
+
+    /** 内置神经语音的状态文案 */
+    fun neuralStatus(): String = tts.neuralStatus
+
+    /** 内置神经语音是否已经就绪 */
+    fun neuralReady(): Boolean = tts.neuralAvailable
+
     /** 引擎实际生效的音色名（和「我们选中的」可能不一致，界面要如实显示） */
     fun actualVoiceName(): String = tts.actualVoiceName
 
@@ -679,7 +896,9 @@ class PlayerController(private val context: Context) {
             lastPitch = _state.value.pitch,
             maleVoices = infos.count { it.gender == VoiceGender.MALE },
             femaleVoices = infos.count { it.gender == VoiceGender.FEMALE },
-            unknownVoices = infos.count { it.gender == VoiceGender.NEUTRAL }
+            unknownVoices = infos.count { it.gender == VoiceGender.NEUTRAL },
+            neuralStatus = tts.neuralStatus,
+            neuralMaleVoices = NeuralSpeakers.MALE_IDS.size
         )
     }
 
@@ -704,6 +923,7 @@ class PlayerController(private val context: Context) {
         )
         sb.appendLine("引擎实际在用：${diag.actualVoice.ifBlank { "未知" }}")
         sb.appendLine("应用记录：${diag.selectedVoice.ifBlank { "（自动挑选）" }}")
+        sb.appendLine("内置神经语音：${diag.neuralStatus.ifBlank { "未加载" }}（男声 ${diag.neuralMaleVoices} 个）")
         sb.appendLine("当前风格：${VoicePresets.byId(settings.presetId).name}")
         sb.appendLine("当前音调：${_state.value.pitch}")
         sb.appendLine("变速方式：${if (diag.playbackSpeed) "播放层" else "引擎"}")
@@ -983,9 +1203,14 @@ class PlayerController(private val context: Context) {
      */
     private fun loadChapter(index: Int, startChar: Int = 0) {
         val ch = chapters.getOrNull(index) ?: return
-        // 换章了，上一章的合成任务作废
-        synthJobs.clear()
-        synthIdByIndex.clear()
+        // 换章了，上一章的合成任务作废。
+        //
+        // 这里**必须连引擎队列一起清掉**：引擎的合成任务是排队执行的，
+        // 旧章的任务还压着的话，新章的第一句得排在它们后面才轮得到 ——
+        // 听起来就是「切章之后停半天」。让引擎 stop() 一下就能把队列清空。
+        dropSynthJobs(stopEngine = true)
+        chapterLoadedAt = System.currentTimeMillis()
+        lastProgressAt = chapterLoadedAt
         // 按「原文章落」逐段准备，这样阅读模式的段落与朗读单元能一一对应
         val rawParagraphs: List<String> = splitParagraphs(ch.content)
         val body = mutableListOf<Utterance>()
@@ -1164,27 +1389,33 @@ class PlayerController(private val context: Context) {
         }
         val u = utterances[utteranceIndex]
         speaking = true
+        // 刚接下这一条，看门狗的计时从这里重新开始
+        lastProgressAt = System.currentTimeMillis()
         _state.value = s.copy(preparing = true, currentParagraph = u.paragraphIndex)
 
         val prof = profile()
         val plan = planFor(u, prof)
 
         if (cache.has(plan.key)) {
+            currentSynthId = null
             startPlayback(plan.file, u)
             prefetchAhead()
             return
         }
         if (synthIdByIndex.containsKey(utteranceIndex)) {
             // 已经在合成队列里（多半是预合成提前做完了），等回调
+            currentSynthId = synthIdByIndex[utteranceIndex]
             prefetchAhead()
             return
         }
         if (!ensureSynth(utteranceIndex, plan)) {
             speaking = false
+            currentSynthId = null
             _state.value = _state.value.copy(preparing = false)
             fallbackSpeak(plan.text, plan.speed, plan.pitch)
             return
         }
+        currentSynthId = synthIdByIndex[utteranceIndex]
         prefetchAhead()
     }
 
@@ -1193,6 +1424,8 @@ class PlayerController(private val context: Context) {
         // 这些任务不会再回调，所以记录必须清掉，否则下次会以为「还在合成」而干等。
         synthJobs.clear()
         synthIdByIndex.clear()
+        currentSynthId = null
+        lastProgressAt = System.currentTimeMillis()
         val id = "spk_${System.currentTimeMillis()}_$utteranceIndex"
         val ok = tts.speak(text, id, rate, pitch)
         if (!ok) {
@@ -1201,6 +1434,9 @@ class PlayerController(private val context: Context) {
             return
         }
         pendingSpeakId = id
+        // 直接朗读这条路播放器没有参与，但「这一条正在处理中」的状态必须保持住，
+        // 否则看门狗会把它误判成「调度没推进」，白白重启一次。
+        speaking = true
     }
 
     private var pendingSpeakId: String? = null
@@ -1223,9 +1459,23 @@ class PlayerController(private val context: Context) {
                     return@setOnPreparedListener
                 }
                 it.start()
+                // 真正开始出声了，重新给看门狗计时
+                lastProgressAt = System.currentTimeMillis()
+                lastObservedPlaying = true
             }
             mp.setOnCompletionListener { onPlaybackFinished(u) }
-            mp.setOnErrorListener { _, _, _ -> true }
+            // 播放器出错时**不能只是返回 true 把错误吞掉**。
+            //
+            // 以前这里写的是 `setOnErrorListener { _, _, _ -> true }`：
+            // 错误被吃掉，既不恢复 `speaking` 标志，也不重新调度，
+            // 于是 `pump()` 每次都在 `if (speaking) return` 处直接返回，
+            // 再也没有新的一句被合成 —— 表现为「听书听一半突然就停了」。
+            //
+            // 正确做法：恢复标志位 + 走正常流程继续下一句。
+            mp.setOnErrorListener { _, what, extra ->
+                onPlaybackError(u, what, extra)
+                true
+            }
             mp.setDataSource(file.absolutePath)
             mp.setVolume(_state.value.volume, _state.value.volume)
             mp.prepareAsync()
@@ -1323,6 +1573,10 @@ class PlayerController(private val context: Context) {
 
     private fun onPlaybackFinished(u: Utterance?) {
         speaking = false
+        currentSynthId = null
+        lastObservedPlaying = false
+        stallCount = 0
+        lastProgressAt = System.currentTimeMillis()
         utteranceIndex += 1
         charDone += u?.text?.length ?: 0
         val nextParagraph = utterances.getOrNull(utteranceIndex)?.paragraphIndex ?: -1
@@ -1338,21 +1592,70 @@ class PlayerController(private val context: Context) {
         main.postDelayed({ pump() }, pause)
     }
 
+    /**
+     * 播放器报错。
+     *
+     * 以前这里写的是 `setOnErrorListener { _, _, _ -> true }` —— 错误被整个吞掉：
+     * 既不恢复 `speaking` 标志，也不重新调度。于是 `pump()` 每次都在第一行
+     * `if (speaking) return` 处直接返回，再也不会有新的一句被合成 ——
+     * 表现出来就是「听书听一半突然就停了」，而界面还显示「正在朗读」。
+     *
+     * 现在：恢复标志位，把这一句换一条路播（缓存文件可能不完整，删掉重新来）。
+     */
+    private fun onPlaybackError(u: Utterance?, what: Int, extra: Int) {
+        speaking = false
+        currentSynthId = null
+        lastObservedPlaying = false
+        _state.value = _state.value.copy(preparing = false)
+        // 把这一句的合成记录丢掉，别让下一次误判成「还在合成」
+        val idx = utteranceIndex
+        synthIdByIndex.remove(idx)
+        val it = synthJobs.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value.index == idx) it.remove()
+        }
+        val uu = u ?: utterances.getOrNull(idx)
+        if (uu == null) {
+            skipCurrent()
+            return
+        }
+        val prof = profile()
+        val plan = planFor(uu, prof)
+        // 缓存里这份文件很可能是不完整的，删掉它，下次重新合成
+        try {
+            cache.remove(plan.key)
+        } catch (e: Throwable) {
+            // 忽略
+        }
+        // 换一条路：直接让引擎朗读这一句
+        fallbackSpeak(plan.text, plan.speed, plan.pitch)
+    }
+
     private fun onEngineDone(id: String) {
         main.post {
             if (id.startsWith("syn_")) {
-                val job = synthJobs.remove(id) ?: return@post
+                val job = synthJobs.remove(id)
+                if (job == null) {
+                    // 任务记录已经不在了（换章、暂停时清掉的）。
+                    // 如果它正好是**当前这一条**的任务，说明这一条永远等不到结果了 ——
+                    // 必须把状态复位并重新调度，否则整条链路就卡在这里不动了。
+                    recoverLostSynth(id)
+                    return@post
+                }
                 synthIdByIndex.remove(job.index)
+                if (job.index == utteranceIndex) currentSynthId = null
                 val u = utterances.getOrNull(job.index)
                 if (job.index != utteranceIndex) {
                     // 只是预合成完成，文件已经落盘，等播到它时按 key 校验即可
                     prefetchAhead()
                     return@post
                 }
+                lastProgressAt = System.currentTimeMillis()
                 val plan = planFor(u ?: Utterance(), profile())
                 if (plan.key != job.key) {
                     // 合成期间用户改了语速/音调：这份是旧参数的成品，按新参数重合成
                     if (ensureSynth(job.index, plan)) {
+                        currentSynthId = synthIdByIndex[job.index]
                         prefetchAhead()
                     } else {
                         speaking = false
@@ -1373,7 +1676,10 @@ class PlayerController(private val context: Context) {
                 if (id != pendingSpeakId) return@post
                 pendingSpeakId = null
                 speaking = false
-                onPlaybackFinished(utterances.getOrNull(utteranceIndex - 1))
+                // 刚才念的是**当前**这一条（utteranceIndex 还没往前走），
+                // 早前这里写的是 `utteranceIndex - 1`，等于把上一条的字数算进了本条，
+                // 于是「已读字数」会一直少一条 —— 章节百分比也就跟着偏低。
+                onPlaybackFinished(utterances.getOrNull(utteranceIndex))
             }
         }
     }
@@ -1381,8 +1687,13 @@ class PlayerController(private val context: Context) {
     private fun onEngineError(id: String) {
         main.post {
             if (id.startsWith("syn_")) {
-                val job = synthJobs.remove(id) ?: return@post
+                val job = synthJobs.remove(id)
+                if (job == null) {
+                    recoverLostSynth(id)
+                    return@post
+                }
                 synthIdByIndex.remove(job.index)
+                if (job.index == utteranceIndex) currentSynthId = null
                 if (job.index != utteranceIndex) {
                     prefetchAhead()
                     return@post
@@ -1405,7 +1716,29 @@ class PlayerController(private val context: Context) {
         }
     }
 
+    /**
+     * 合成任务的回调回来了，但任务记录已经被清掉（换章、暂停、切引擎）。
+     *
+     * 如果它正好是**当前这一条**的任务，说明这一条永远等不到结果了。
+     * 早前这里是直接 `return`：状态位不复位，`pump()` 每次都在第一行
+     * `if (speaking) return` 处返回 —— 听书就永久卡住，界面还显示「正在朗读」。
+     *
+     * 现在把状态复位并重新调度，让这一条重新合成一次。
+     */
+    private fun recoverLostSynth(id: String) {
+        if (id != currentSynthId) return
+        currentSynthId = null
+        speaking = false
+        _state.value = _state.value.copy(preparing = false)
+        lastProgressAt = System.currentTimeMillis()
+        if (_state.value.playing) {
+            main.post { pump() }
+        }
+    }
+
     private fun skipCurrent() {
+        currentSynthId = null
+        lastProgressAt = System.currentTimeMillis()
         utteranceIndex += 1
         if (utteranceIndex >= utterances.size) {
             onChapterEnd()
@@ -1416,6 +1749,8 @@ class PlayerController(private val context: Context) {
 
     private fun onChapterEnd() {
         speaking = false
+        currentSynthId = null
+        lastObservedPlaying = false
         val next = _state.value.chapterIndex + 1
         if (next < chapters.size && settings.autoNextChapter) {
             loadChapter(next)
@@ -1423,29 +1758,46 @@ class PlayerController(private val context: Context) {
         } else {
             _state.value = _state.value.copy(playing = false, preparing = false)
             saveProgress(true)
+            stopWatchdog()
             stopService()
         }
     }
 
     private fun stopSpeaking() {
         speaking = false
+        currentSynthId = null
+        lastObservedPlaying = false
         // tts.stop() 会掐掉引擎队列里正在合成的任务，这些任务不会再回调，
         // 必须把记录清掉，否则下次播放会以为「还在合成」而干等。
         // 已经落盘但回调还没到的文件会由 WavCache 的完整性校验把关，半截文件不会被播放。
-        synthJobs.clear()
-        synthIdByIndex.clear()
+        dropSynthJobs(stopEngine = true)
         pendingSpeakId = null
-        try {
-            tts.stop()
-        } catch (e: Throwable) {
-            // 忽略
-        }
         try {
             mediaPlayer?.pause()
         } catch (e: Throwable) {
             // 忽略
         }
         _state.value = _state.value.copy(preparing = false)
+    }
+
+    /**
+     * 丢掉所有在途的合成任务。
+     *
+     * @param stopEngine 是否同时让引擎把队列清空。
+     *
+     * 引擎的合成任务是**排队**执行的：不把队列清掉的话，旧章的任务还压着，
+     * 新章的第一句要排在它们后面才轮得到 —— 听起来就是「切章之后停半天」。
+     */
+    private fun dropSynthJobs(stopEngine: Boolean) {
+        currentSynthId = null
+        synthJobs.clear()
+        synthIdByIndex.clear()
+        if (!stopEngine) return
+        try {
+            tts.stop()
+        } catch (e: Throwable) {
+            // 忽略
+        }
     }
 
     private fun saveProgress(finished: Boolean) {
@@ -1456,15 +1808,201 @@ class PlayerController(private val context: Context) {
         persistSession()
     }
 
+    // ---------------------------------------------------------------- 看门狗
+
+    /** 启动看门狗定时器（幂等） */
+    private fun startWatchdog() {
+        if (watchdogStarted) return
+        watchdogStarted = true
+        lastProgressAt = System.currentTimeMillis()
+        lastObservedPlaying = false
+        main.removeCallbacks(watchdogRunnable)
+        main.postDelayed(watchdogRunnable, PlaybackWatchdog.CHECK_INTERVAL_MS)
+    }
+
+    /** 停掉看门狗定时器（幂等） */
+    private fun stopWatchdog() {
+        if (!watchdogStarted) return
+        watchdogStarted = false
+        main.removeCallbacks(watchdogRunnable)
+    }
+
+    /**
+     * 看门狗的检查。
+     *
+     * 每隔两秒问一次：「按理说现在应该有事情在发生吗？如果没有，就把它拉起来。」
+     *
+     * 逐条修完已知的死锁路径之后，这一层是**兜底**：
+     * 播放链路里还有别的不为人知的坑，但只要状态机停在半路超过阈值，
+     * 这里就能自己把它推回正轨，而不是让用户对着一个「正在朗读」却没声音的界面发呆。
+     */
+    private fun checkWatchdog() {
+        if (!_state.value.playing) return
+        val now = System.currentTimeMillis()
+        val alive = try {
+            mediaPlayer?.isPlaying == true
+        } catch (e: Throwable) {
+            false
+        }
+        // 播放器刚刚从「在播」变成「不在播」。这种情况最常见的成因是
+        // 系统把音频焦点收走了 —— MediaPlayer 会被悄悄暂停，完成回调不再来，
+        // 状态机就永远停在「正在朗读」。
+        val justStopped = lastObservedPlaying && !alive
+        lastObservedPlaying = alive
+
+        val verdict = PlaybackWatchdog.judge(
+            playing = true,
+            speaking = speaking,
+            synthPending = currentSynthId != null,
+            playbackAlive = alive,
+            stalledForMs = now - lastProgressAt,
+            chapterJustStarted = (now - chapterLoadedAt) < PlaybackWatchdog.CHAPTER_GRACE_MS,
+            justStoppedPlaying = justStopped,
+            directSpeaking = pendingSpeakId != null
+        )
+        when (verdict.action) {
+            PlaybackWatchdog.Action.NONE -> Unit
+            PlaybackWatchdog.Action.RESUME_SYNTH -> recoverSynthStall()
+            PlaybackWatchdog.Action.RESUME_PLAYBACK -> recoverPlaybackStall()
+            PlaybackWatchdog.Action.RESTART_ALL -> recoverScheduleStall()
+        }
+    }
+
+    /**
+     * 合成卡死：丢掉当前任务，重新合成这一句。
+     *
+     * 引擎收了任务却既不报错也不完成，是各家 ROM 引擎长期运行后的常见毛病。
+     */
+    private fun recoverSynthStall() {
+        stallCount += 1
+        if (stallCount > maxStallRetry) {
+            // 这句反复卡住就别死磕了 —— 跳过它，继续往下读，
+            // 免得整本书卡在这一句上不动。
+            stallCount = 0
+            dropSynthJobs(stopEngine = true)
+            speaking = false
+            pendingSpeakId = null
+            _state.value = _state.value.copy(preparing = false)
+            skipCurrent()
+            return
+        }
+        dropSynthJobs(stopEngine = true)
+        speaking = false
+        pendingSpeakId = null
+        _state.value = _state.value.copy(preparing = false)
+        lastProgressAt = System.currentTimeMillis()
+        main.post { pump() }
+    }
+
+    /**
+     * 播放卡死：把当前这句重新起播。
+     *
+     * 这里先等一拍再动手：有一种情况是「刚刚正常播完，完成回调还在路上」，
+     * 不等一下就会把最后一句原样再播一遍。
+     */
+    private fun recoverPlaybackStall() {
+        main.removeCallbacks(playbackConfirmRunnable)
+        main.postDelayed(playbackConfirmRunnable, 1200L)
+    }
+
+    private val playbackConfirmRunnable = Runnable {
+        if (!_state.value.playing) return@Runnable
+        // 完成回调已经到了，说明是正常结束，不用管
+        if (!speaking) return@Runnable
+        doRecoverPlaybackStall()
+    }
+
+    private fun doRecoverPlaybackStall() {
+        stallCount += 1
+        val u = currentUtterance()
+        if (u == null) {
+            speaking = false
+            skipCurrent()
+            return
+        }
+        if (stallCount > maxStallRetry) {
+            // 这句怎么都起播不出来，跳过它，别让整本书卡住
+            stallCount = 0
+            speaking = false
+            pendingSpeakId = null
+            _state.value = _state.value.copy(preparing = false)
+            skipCurrent()
+            return
+        }
+        val prof = profile()
+        val plan = planFor(u, prof)
+        lastProgressAt = System.currentTimeMillis()
+        if (cache.has(plan.key)) {
+            speaking = true
+            currentSynthId = null
+            pendingSpeakId = null
+            startPlayback(plan.file, u)
+        } else {
+            speaking = false
+            fallbackSpeak(plan.text, plan.speed, plan.pitch)
+        }
+    }
+
+    /**
+     * 整个调度都没在动：把调度重新拉起来。
+     */
+    private fun recoverScheduleStall() {
+        if (pendingSpeakId != null) {
+            // 直接朗读这条路超时了，不等确认，直接重来
+            doRecoverScheduleStall()
+            return
+        }
+        main.removeCallbacks(scheduleConfirmRunnable)
+        main.postDelayed(scheduleConfirmRunnable, 1200L)
+    }
+
+    private val scheduleConfirmRunnable = Runnable {
+        if (!_state.value.playing) return@Runnable
+        // pump() 已经被叫起来了，不用管
+        if (speaking) return@Runnable
+        doRecoverScheduleStall()
+    }
+
+    private fun doRecoverScheduleStall() {
+        stallCount += 1
+        speaking = false
+        currentSynthId = null
+        pendingSpeakId = null
+        _state.value = _state.value.copy(preparing = false)
+        lastProgressAt = System.currentTimeMillis()
+        if (stallCount > maxStallRetry) {
+            stallCount = 0
+            skipCurrent()
+            return
+        }
+        main.post { pump() }
+    }
+
     private fun startService() {
-        if (serviceStarted) return
         serviceStarted = true
         try {
             val intent = Intent(appContext, PlaybackService::class.java)
+            // **不做「已经启动过就跳过」的短路。**
+            //
+            // 前台服务在暂停时���自己 stopSelf() 销毁掉（收起通知），
+            // 而那个时刻控制器这边的标志位未必来得及复位 —— 短路会让前台服务
+            // 再也起不来。于是息屏或切到后台后，系统回收进程，朗读就「莫名其妙」停了，
+            // 而且锁屏上的播放控制也会整个消失。
+            //
+            // startForegroundService 对已在运行的服务是幂等的，重发一次只是刷新通知。
             ContextCompat.startForegroundService(appContext, intent)
         } catch (e: Throwable) {
             serviceStarted = false
         }
+    }
+
+    /**
+     * 前台服务自己停掉了（暂停后通知被收起）。
+     *
+     * 服务那边会把标志位复位，这样下次播放能正常把服务重新拉起来。
+     */
+    fun onServiceStopped() {
+        serviceStarted = false
     }
 
     private fun stopService() {
@@ -1490,6 +2028,7 @@ class PlayerController(private val context: Context) {
     }
 
     fun release() {
+        stopWatchdog()
         stopSpeaking()
         try {
             mediaPlayer?.release()

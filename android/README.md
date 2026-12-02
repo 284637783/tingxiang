@@ -15,9 +15,9 @@
 
 ## 一、直接安装（推荐）
 
-1. 把 `tingxiang-v1.9.1.apk` 传到手机（微信文件传输助手 / 数据线 / U 盘都行）。
+1. 把 `tingxiang-v1.10.0.apk` 传到手机（微信文件传输助手 / 数据线 / U 盘都行）。
    > GitHub Release 里的资产名必须是纯 ASCII —— GitHub 会自动剥掉中文，
-   > 所以 APK 在 Releases 上叫 `tingxiang-v1.9.1.apk`（应用在桌面上仍然叫「听享」）。
+   > 所以 APK 在 Releases 上叫 `tingxiang-v1.10.0.apk`（应用在桌面上仍然叫「听享」）。
 2. 在手机的「文件管理」里点这个 APK。
 3. 首次安装会提示「未知来源应用」，按提示允许**文件管理**（或你使用的浏览器）安装应用即可。
 4. 如果 HarmonyOS 提示「纯净模式」或「应用风险」，按提示选择「继续安装」。
@@ -47,7 +47,7 @@
 ```powershell
 # 在 platform-tools 目录下
 .\adb.exe devices
-.\adb.exe install -r "tingxiang-v1.9.1.apk"
+.\adb.exe install -r "tingxiang-v1.10.0.apk"
 ```
 
 ---
@@ -272,6 +272,72 @@ v1.2.0 的处理：
 支持的 LRC 变体：`[mm:ss]` / `[mm:ss.xx]` / `[mm:ss.xxx]`、一行多个时间戳、
 `[ti:] [ar:] [al:] [by:] [offset:]` 元信息、增强 LRC 的逐字时间戳 `<00:12.34>`（会被丢掉）。
 没有时间戳的纯文本也能显示，只是不会滚动高亮。
+
+### v1.10.0 更新了什么
+
+这一版集中解决四件事：听书莫名暂停、书架不显示进度、以及**终于有了真正的男声**。
+
+**一、听书不再「莫名其妙暂停」**
+
+播放链路里有好几条路会让状态机停在半路 —— 界面还显示「正在朗读」，但声音永远不来：
+
+1. `MediaPlayer` 报错时被 `setOnErrorListener { _, _, _ -> true }` 整个吞掉：
+   既不恢复 `speaking` 标志，也不重新调度，于是 `pump()` 每次都在
+   `if (speaking) return` 处直接返回，再也不会有新的一句被合成。
+2. 引擎回调回来时任务记录已经被清掉（换章、暂停过），代码直接 `return`，
+   但 `speaking` 仍然是 true —— 同样的死锁。
+3. 引擎收下任务却既不完成也不报错（不少 ROM 引擎长时间运行后会这样）。
+4. 换章时只清了应用自己的任务表，**引擎队列里旧章的任务还压着** ——
+   新章的第一句得排在它们后面才轮得到，听起来就是「切章之后停半天」。
+5. **前台服务的标志位不同步**：服务在暂停时把自己 `stopSelf()` 销毁了，
+   而控制器那边「服务已启动」的标志还挂着；下次播放因为「已经启动过就跳过」
+   的短路，前台服务再也起不来 —— 息屏或切后台后系统回收进程，朗读就停了，
+   锁屏上的播放控制也整个消失。
+
+改动：
+
+- **错误不再被吞**：播放器报错 → 恢复标志位 → 删掉可疑的缓存文件 → 换一条路重播。
+- **回调对不上任务时也要复位**：认得出「它正是当前这一条」就重新调度，
+  认不出（已经换章了）就什么都不做。
+- **换章时把引擎队列一起清掉**，新章不再排队等旧章。
+- **前台服务每次播放都重新拉起**（幂等）；服务自己销毁时会把标志位复位。
+- **加了看门狗兜底**：每 2 秒问一次「按理说现在应该有事情在发生吗」。
+  合成 15 秒没回音就重新合成；该播没播 10 秒就重新起播；
+  播放器**刚刚**从「在播」变成「不在播」（音频焦点被抢走时最典型的症状）
+  则立刻恢复。同一句反复卡死超过 3 次就跳过它，不在一句上死磕。
+  判定逻辑抽成纯函数 `PlaybackWatchdog`，配 16 项单元测试。
+
+**二、书架：正在听的书置顶 + 已读百分比**
+
+- **当前在读的那本永远排在书架最上面**，其余书的相对顺序不动（还是导入顺序）。
+- 正在听的那本标题旁加一个「正在听」的小标签。
+- 进度条从「按章节数粗估」改成**按真实字数算**，下面直接写「已读 42%」；
+  读完了显示「已读完」。
+- 为了算得准，导入时会把**每章的起始字数偏移**存进书架；
+  升级前就有的老书，第一次被打开时用解析结果补上。
+
+**三、内置神经语音 —— 男播音员终于是真男声**
+
+之前拿不到男声，是因为**手机自带的系统 TTS 引擎基本只带女声**
+（华为的引擎就是典型），而 `setPitch` / `setSpeechRate` 这类设置
+要么被 ROM 忽略、要么把声音压得发闷 —— 听着仍然是女声。
+
+v1.10.0 起应用**自带一个离线神经语音模型**：
+
+- 模型：**AISHELL-3 的 VITS 量化版**（`vits-aishell3.int8.onnx`，174 个说话人）。
+- 运行时：**sherpa-onnx 的 Android 版**（onnxruntime + JNI），全部本地 CPU 推理，
+  不联网、不需要系统引擎配合。
+- **说话人的性别不靠任何外部的对照表**，而是拿模型自己合成一遍、量基频（F0）：
+  男声基频一般 100~160 Hz，女声 190~300 Hz，中间有明显的空档；
+  实测这批说话人的分布是 min 103.9 / median 235.3 / max 296.3 Hz，确实是双峰。
+  阈值取 185 Hz，落在空档里 —— **36 个男声、138 个女声**，怎么微调都不会改变分类结果。
+- 用法：系统引擎给不出对应性别时（比如选了「男播音员」而引擎只有女声），
+  **自动切到内置神经语音**；也可以在「设置 → 语音引擎」里手动选
+  「内置神经语音（离线）」，再逐个试听挑音色（精选了 12 男 + 12 女）。
+- 代价说清楚：模型是 **8 kHz**（电话音质），比手机自带引擎略糙；
+  APK 也因此大了一圈（原生库 + 模型约 90 MB）。
+- 源码包**不含**这两块第三方二进制（52 MB 的 AAR + 40 MB 的模型），
+  用 `tools/fetch-neural-assets.ps1` 从 sherpa-onnx 官方发布取回，可复现。
 
 ### v1.9.1 更新了什么
 
@@ -931,7 +997,7 @@ android/
 │     │     ├─ SettingsScreen.kt   设置（播音风格 / 音色 / 拟人化开关）
 │     │     └─ MainViewModel.kt    界面与控制器之间的桥
 │     └─ res/                    图标（耳机+书+音符）、主题、字符串
-│  └─ src/test/                155 项单元测试
+│  └─ src/test/                217 项单元测试
 └─ ../android-toolchain/          便携工具链（JDK 17 + SDK 34 + Gradle 8.7）
 ```
 
@@ -961,9 +1027,9 @@ powershell -ExecutionPolicy Bypass -File .\build-apk.ps1 -Task assembleDebug
 | 项目 | 结果 |
 |---|---|
 | `assembleRelease` | **BUILD SUCCESSFUL**，产物 `app/build/outputs/apk/release/app-release.apk` |
-| 版本 | v1.9.1（versionCode 27） |
-| APK 大小 | 18.32 MB（release）／23.79 MB（debug） |
-| SHA-256 | `7F15CF0F200EAEBFAAE03948043E146E5BD016D615C5AED007724AD7D438E459` |
+| 版本 | v1.10.0（versionCode 28） |
+| APK 大小 | 99.09 MB（release）／105.44 MB（debug）—— 含内置神经语音的原生库与声学模型 |
+| SHA-256 | `78878969669099B3AA49447E9AD062282CCA58983CAC746D22B87AE58C326FCC` |
 | 签名 | APK Signature Scheme **v2**，证书 `CN=OfflineListen, O=OfflineListen, C=CN`，RSA 2048，SHA-256 `2ce0c623…9218` |
 | package | `com.offlinelisten.booktts` |
 | minSdk / targetSdk | 26 / 34 |
@@ -1001,10 +1067,10 @@ uses-permission: android.permission.READ_EXTERNAL_STORAGE   (maxSdkVersion=32)
 APK 内还打包了 PdfBox-Android 的 114 个字体/CMap 资源（`assets/com/tom_roush/fontbox/...`），
 中文 PDF 的 ToUnicode 映射在离线状态下同样可用。
 
-### 单元测试：155 项全部通过
+### 单元测试：217 项全部通过
 
 ```
-gradle :app:testDebugUnitTest     →  BUILD SUCCESSFUL, 155 tests, 0 failed
+gradle :app:testDebugUnitTest     →  BUILD SUCCESSFUL, 217 tests, 0 failed
 ```
 
 - `TextPipelineTest`（41 项）：数字读法（`2024年→二零二四年`、`10:30→十点三十分`、

@@ -24,7 +24,14 @@ data class Book(
     val addedAt: Long,
     val lastReadChapter: Int = 0,
     val lastReadChar: Int = 0,
-    val finished: Boolean = false
+    val finished: Boolean = false,
+    /**
+     * 每章开始之前全书已累计的字数，下标 i 对应第 i 章。
+     *
+     * 有了它才能算出整本书的已读百分比（不然只能按章节数粗估）。
+     * 导入时就会算好；导入之前的老书可能是空的，等第一次被打开时再补。
+     */
+    val chapterCharOffsets: List<Int> = emptyList()
 )
 
 /**
@@ -72,7 +79,8 @@ class LibraryStore(context: Context) {
                             addedAt = o.optLong("addedAt"),
                             lastReadChapter = o.optInt("lastReadChapter"),
                             lastReadChar = o.optInt("lastReadChar"),
-                            finished = o.optBoolean("finished")
+                            finished = o.optBoolean("finished"),
+                            chapterCharOffsets = readChapterOffsets(o)
                         )
                     )
                 }
@@ -81,6 +89,23 @@ class LibraryStore(context: Context) {
             // 书架损坏时不要让 App 起不来
         }
         _books.value = list
+    }
+
+    /**
+     * 读取每章起始偏移。
+     *
+     * 这个字段是后加的，老数据里根本没有；就算有也可能被写坏了。
+     * 两种情况都按「没有偏移」处理 —— 少个百分比，总比书架整个打不开强。
+     */
+    private fun readChapterOffsets(o: JSONObject): List<Int> {
+        return try {
+            val arr = o.optJSONArray("chapterCharOffsets") ?: return emptyList()
+            val out = ArrayList<Int>(arr.length())
+            for (i in 0 until arr.length()) out.add(arr.optInt(i))
+            out
+        } catch (e: Throwable) {
+            emptyList()
+        }
     }
 
     private fun save() {
@@ -101,6 +126,10 @@ class LibraryStore(context: Context) {
                 o.put("lastReadChapter", b.lastReadChapter)
                 o.put("lastReadChar", b.lastReadChar)
                 o.put("finished", b.finished)
+                // 章节偏移存成 JSON 数组：[0, 3000, 5200, ...]
+                val offs = JSONArray()
+                for (v in b.chapterCharOffsets) offs.put(v)
+                o.put("chapterCharOffsets", offs)
                 arr.put(o)
             }
             jsonFile.writeText(arr.toString(), Charsets.UTF_8)
@@ -175,6 +204,13 @@ class LibraryStore(context: Context) {
                     coverPath = null
                 }
             }
+            // 记下每章开始之前的累计字数：算整本书的已读百分比要用
+            val offsets = ArrayList<Int>(parsed.chapters.size)
+            var acc = 0
+            for (ch in parsed.chapters) {
+                offsets.add(acc)
+                acc += ch.charCount
+            }
             val book = Book(
                 id = id,
                 title = parsed.title.ifBlank { displayName.substringBeforeLast('.', displayName) },
@@ -185,7 +221,8 @@ class LibraryStore(context: Context) {
                 coverPath = coverPath,
                 chapterCount = parsed.chapters.size,
                 totalChars = parsed.totalChars,
-                addedAt = System.currentTimeMillis()
+                addedAt = System.currentTimeMillis(),
+                chapterCharOffsets = offsets
             )
             _books.value = listOf(book) + _books.value
             save()
@@ -237,6 +274,28 @@ class LibraryStore(context: Context) {
                     lastReadChar = charProgress,
                     finished = finished || b.finished
                 )
+            } else {
+                b
+            }
+        }
+        if (changed) {
+            _books.value = next
+            save()
+        }
+    }
+
+    /**
+     * 补写每章起始偏移。
+     *
+     * 导入之前就已经在用的老书没有这个数据，第一次被打开时由播放控制器
+     * 用解析结果补上；补上之后书架上的已读百分比才算得准。
+     */
+    fun updateChapterOffsets(bookId: String, offsets: List<Int>) {
+        var changed = false
+        val next = _books.value.map { b ->
+            if (b.id == bookId) {
+                changed = true
+                b.copy(chapterCharOffsets = offsets)
             } else {
                 b
             }

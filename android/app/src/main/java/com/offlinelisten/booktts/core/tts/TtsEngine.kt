@@ -52,6 +52,112 @@ class TtsEngine(private val context: Context) {
     var availableVoices: List<Voice> = emptyList()
         private set
 
+    // ---------------------------------------------------------------- 内置神经语音
+
+    /**
+     * 内置的神经语音引擎（离线，AISHELL-3 VITS）。
+     *
+     * 为什么需要它：国产 ROM 的系统 TTS 引擎基本只带女声，而且
+     * `setPitch` / `setSpeechRate` 这类设置要么被忽略、要么把声音压得发闷，
+     * 听着仍然是女声 —— 用户反馈的「播放声音没有男声」就是这么来的。
+     * 想给出**真正的男声**，只能自己带一个多说话人的神经模型。
+     */
+    private val neural = NeuralTts(context.applicationContext)
+
+    /** 当前是否正在用内置神经语音合成 */
+    @Volatile
+    var usingNeural: Boolean = false
+        private set
+
+    /** 当前神经说话人编号（-1 表示没在用） */
+    @Volatile
+    var neuralSid: Int = -1
+        private set
+
+    /** 内置神经语音是否已经就绪（模型解压并初始化完成） */
+    val neuralAvailable: Boolean get() = neural.ready
+
+    /** 内置神经语音的加载状态，供界面展示 */
+    val neuralStatus: String get() = neural.status
+
+    /**
+     * 在后台准备内置神经语音（解压模型 + 初始化推理引擎）。
+     *
+     * 模型有几十兆，解压和初始化都要几秒，所以放在后台做，做完再回调。
+     */
+    fun prepareNeural(onReady: (Boolean) -> Unit) {
+        neural.prepare { ok ->
+            main.post { onReady(ok) }
+        }
+    }
+
+    /**
+     * 选中一个内置神经音色。
+     *
+     * @return 是否成功（模型没就绪时返回 false）
+     */
+    fun selectNeuralVoice(sid: Int): Boolean {
+        if (!neural.ready) {
+            voiceSwitchError = "内置神经语音还没准备好"
+            return false
+        }
+        if (sid < 0 || sid >= NeuralSpeakers.TOTAL) {
+            voiceSwitchError = "没有编号为 $sid 的说话人"
+            return false
+        }
+        neuralSid = sid
+        usingNeural = true
+        val name = NeuralSpeakers.voiceName(sid)
+        voiceId = name
+        actualVoiceName = name
+        voiceSwitchError = ""
+        return true
+    }
+
+    /** 内置神经音色的名字列表（精选的一批，男声 + 女声） */
+    fun neuralVoiceNames(): List<String> =
+        (NeuralSpeakers.CURATED_MALE + NeuralSpeakers.CURATED_FEMALE).map {
+            NeuralSpeakers.voiceName(it)
+        }
+
+    /**
+     * 合成到文件（内置神经语音）。
+     *
+     * 神经合成不是「排队」的接口，而是一次真实的推理，所以放到后台线程做，
+     * 做完再回调 onUtteranceDone —— 对上层来说和系统引擎的行为完全一致。
+     */
+    private fun neuralSynthesizeToFile(
+        text: String,
+        file: File,
+        utteranceId: String,
+        speed: Float
+    ): Boolean {
+        val sid = neuralSid
+        if (sid < 0 || !neural.ready) return false
+        return neural.synthesizeToFile(
+            text = text,
+            sid = sid,
+            speed = speed,
+            file = file,
+            onDone = { onUtteranceDone?.invoke(utteranceId) },
+            onError = { onUtteranceError?.invoke(utteranceId) }
+        )
+    }
+
+    /**
+     * 直接朗读（内置神经语音）。
+     *
+     * 这条路是「合成到文件」失败时的兜底：神经语音这边其实可以合成，
+     * 只是要临时落一个文件再播。
+     */
+    private fun neuralSpeak(text: String, utteranceId: String, speed: Float): Boolean {
+        val sid = neuralSid
+        if (sid < 0 || !neural.ready) return false
+        return neural.speak(text, sid, speed) {
+            onUtteranceDone?.invoke(utteranceId)
+        }
+    }
+
     /** 可用语音引擎列表，供设置页选择 */
     @Volatile
     var availableEngines: List<TtsEngineInfo> = emptyList()
@@ -213,15 +319,28 @@ class TtsEngine(private val context: Context) {
     /**
      * 切换音色。
      *
+     * 名字是内置神经音色（「神经男声 #69」）时切到内置引擎，
+     * 其余按原来的逻辑在系统引擎里找。
+     *
      * 切不成功时**不会**修改当前音色记录 —— 否则缓存键会和引擎实际用的音色对不上。
      */
     fun selectVoice(name: String): Boolean {
+        val sid = NeuralSpeakers.sidOf(name)
+        if (sid != null) {
+            return selectNeuralVoice(sid)
+        }
         val t = tts ?: return false
         val v = availableVoices.firstOrNull { it.name == name } ?: run {
             voiceSwitchError = "引擎里没有名为「$name」的音色"
             return false
         }
-        return applyVoice(t, v)
+        val ok = applyVoice(t, v)
+        if (ok) {
+            // 切回系统引擎了，把神经引擎的状态复位
+            usingNeural = false
+            neuralSid = -1
+        }
+        return ok
     }
 
     /**
@@ -257,6 +376,9 @@ class TtsEngine(private val context: Context) {
             voiceId = ""
             engineLabel = ""
             failureReason = ""
+            // 换引擎等于换一整套音色，内置神经语音的状态也要复位
+            usingNeural = false
+            neuralSid = -1
             try {
                 val listener = TextToSpeech.OnInitListener { status ->
                     main.post enginePost@{
@@ -299,6 +421,11 @@ class TtsEngine(private val context: Context) {
         rate: Float,
         pitch: Float
     ): Boolean {
+        // 内置神经语音走另一条路：它没有「排队合成」的接口，
+        // 而是真的跑一次推理，所以内部是后台线程 + 完成后回调。
+        if (usingNeural) {
+            return neuralSynthesizeToFile(text, file, utteranceId, rate)
+        }
         val t = tts ?: return false
         if (!isReady) return false
         return try {
@@ -319,6 +446,9 @@ class TtsEngine(private val context: Context) {
 
     /** 退化路径：直接朗读（没有文件缓存时使用） */
     fun speak(text: String, utteranceId: String, rate: Float, pitch: Float): Boolean {
+        if (usingNeural) {
+            return neuralSpeak(text, utteranceId, rate)
+        }
         val t = tts ?: return false
         if (!isReady) return false
         return try {
@@ -360,6 +490,16 @@ class TtsEngine(private val context: Context) {
      * 也不会让引擎停留在被试听的音色上影响后续朗读。
      */
     fun previewWithVoice(name: String, text: String) {
+        // 内置神经音色：直接合成一段播出来（不改动当前选中的音色）
+        val sid = NeuralSpeakers.sidOf(name)
+        if (sid != null) {
+            if (!neural.ready) {
+                voiceSwitchError = "内置神经语音还没准备好"
+                return
+            }
+            neural.speak(text, sid, 1.0f) {}
+            return
+        }
         val t = tts ?: return
         val v = availableVoices.firstOrNull { it.name == name }
         if (v == null) {
