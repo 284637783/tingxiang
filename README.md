@@ -5,7 +5,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/platform-Android%20%7C%20HarmonyOS%20NEXT-brightgreen.svg" alt="Platform">
-    <img src="https://img.shields.io/badge/tests-217%20passed-success.svg" alt="217 tests passed">
+    <img src="https://img.shields.io/badge/tests-224%20passed-success.svg" alt="224 tests passed">
     <img src="https://img.shields.io/badge/network-lyrics%20only%20%28optional%29-orange.svg" alt="Network">
   </p>
 </div>
@@ -49,6 +49,8 @@
 | **章节速览** | 目录弹窗一键跳章；语音缓存命中时瞬间开播 |
 | **自动续播** | 息屏、切后台、音频焦点被抢之后自己爬回来，不再「莫名其妙暂停」 |
 | **阅读进度** | 书架上直接显示「已读 N%」，正在听的那本永远排在最上面 |
+| **音色选择** | 设置页第一张卡只写「现在是谁在读 + 试听 + 更换」，其余收进对话框，一眼看懂就会用 |
+| **播放日志** | 记录每一个可能让声音断开的瞬间，异常时复制一份就能定位到具体是哪一条路 |
 
 ### 音乐
 
@@ -86,9 +88,9 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| [`tingxiang-v1.10.0.apk`](releases) | ≈ 99 MB | 已签名的正式版 APK，手机上直接点开安装（内置了离线神经语音模型，所以体积比之前大） |
-| `tingxiang-android-source-v1.10.0.zip` | ≈ 1.5 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
-| `tingxiang-harmonyos-source-v1.10.0.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开 |
+| [`tingxiang-v1.10.5.apk`](releases) | ≈ 99 MB | 已签名的正式版 APK，手机上直接点开安装（内置了离线神经语音模型，所以体积比之前大） |
+| `tingxiang-android-source-v1.10.5.zip` | ≈ 1.5 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
+| `tingxiang-harmonyos-source-v1.10.5.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开 |
 
 两个源码包就是本仓库对应目录的完整拷贝，**不依赖本仓库也能独立打开编译**。
 
@@ -103,7 +105,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 
 ### Android / APK 版（推荐给 HarmonyOS 4.x）
 
-1. 到本仓库的 **[Releases](releases)** 页面下载 `tingxiang-v1.10.0.apk`；
+1. 到本仓库的 **[Releases](releases)** 页面下载 `tingxiang-v1.10.5.apk`；
 2. 把 APK 传到手机（微信文件传输助手 / 数据线 / U 盘都行）；
 3. 在「文件管理」里点这个 APK；
 4. 首次安装会提示「未知来源应用」，按提示允许**文件管理**（或你使用的浏览器）安装；
@@ -112,7 +114,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 用 adb 的话（需要先装 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)）：
 
 ```powershell
-.\adb.exe install -r "tingxiang-v1.10.0.apk"
+.\adb.exe install -r "tingxiang-v1.10.5.apk"
 ```
 
 **直接覆盖安装即可升级**，签名密钥没有变，手机上已有的数据和设置都会保留。
@@ -169,7 +171,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 如果引擎的音色名看不出性别（很多引擎就叫「音色1」「中文语音」），可以在「设置 → 音色」里
 逐个标注「男声 / 女声」，之后风格就能挑对了。
 
-「设置 → 引擎诊断」可以导出当前引擎的全部音色清单，并统计出男声 / 女声 / 未识别各有多少。
+「设置 → 语音引擎诊断」（点「展开」）可以导出当前引擎的全部音色清单，并统计出男声 / 女声 / 未识别各有多少。
 
 ### 四、音乐
 
@@ -271,7 +273,7 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 │   │   ├── core/store/       书架 / 设置 / 会话持久化
 │   │   ├── service/          前台服务 + MediaSession
 │   │   └── ui/               Compose 界面
-│   └── app/src/test/         217 项单元测试
+│   └── app/src/test/         224 项单元测试
 ├── tools/                    图标源图与生成脚本
 └── docs/                     交付记录与图片
 ```
@@ -284,19 +286,25 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 .\gradlew.bat :app:testDebugUnitTest
 ```
 
-**217 项全部通过**，覆盖：
+**224 项全部通过**，覆盖：
 
 | 测试类 | 数量 | 覆盖内容 |
 |---|---|---|
 | `TextPipelineTest` | 41 | 断句、多音字、数字读法、归一化 |
 | `ReaderAndPresetTest` | 25 | 段落定位、播音风格、音色匹配 |
-| `SessionRestoreTest` | 17 | 播放状态快照编解码、章内断点定位 |
-| `PlaybackRulesTest` | 16 | 播完怎么办、上一首 / 下一首切到哪（单曲循环规则） |
+| `SessionRestoreTest` | 19 | 播放状态快照编解码、章内断点定位、退出时是否在朗读 |
+| `BookProgressTest` | 18 | 已读百分比与章节字数偏移 |
 | `LyricsTest` | 18 | LRC 解析、候选打分与匹配 |
+| `NeuralSpeakersTest` | 16 | 神经语音说话人选择与性别 |
+| `PlaybackRulesTest` | 16 | 播完怎么办、上一首 / 下一首切到哪（单曲循环规则） |
+| `PlaybackWatchdogTest` | 16 | 卡死判定（合成 / 播放 / 调度三条路） |
 | `ParserTest` | 14 | 六种格式解析、编码嗅探 |
 | `MusicLibraryTest` | 10 | 分组、排序、搜索、去重合并 |
 | `TrackCodecTest` | 8 | 曲库持久化编解码 |
+| `ShelfOrderingTest` | 7 | 书架排序（在读的书置顶，其余不动） |
 | `WavCacheTest` | 6 | 合成缓存与完整性校验 |
+| `PlaybackEventLogTest` | 5 | 播放事件日志的环形缓冲与落盘 |
+| `WavWriterTest` | 5 | WAV 写入与限幅 |
 
 ---
 
@@ -311,7 +319,7 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
    系统引擎给不出对应性别时会自动切过去；也可以在「设置 → 语音引擎」里手动选
    「内置神经语音（离线）」，再逐个试听挑音色。
    它的采样率是 8 kHz（电话音质），比手机自带引擎略糙，但换来的是**货真价实的男声**。
-   系统引擎本身有没有男声，可以用「设置 → 引擎诊断 → 复制引擎音色清单」确认。
+   系统引擎本身有没有男声，可以用「设置 → 语音引擎诊断（展开）→ 复制引擎音色清单」确认。
 5. **歌词接口**：用的是网易云和 QQ 音乐的公开接口（非官方），可能随时失效或被限制。
    应用内置了双源互备和逐个候选重试；真的不行还有「导入 .lrc / 粘贴歌词」两条完全离线的路。
 6. **NEXT 版的音乐播放器**尚未实现，只有听书功能。
@@ -322,10 +330,11 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 
 完整的功能演进与修复过程，见 **[docs/交付与版本记录.md](docs/交付与版本记录.md)**。
 
-当前版本 **v1.10.0**（versionCode 28），主要变化：
+当前版本 **v1.10.5**（versionCode 33），主要变化：
 
 | 版本 | 一句话 |
 |---|---|
+| v1.10.5 | 音色选择界面重做：设置页只留「现在是谁在读 + 试听 + 更换」，换音色收进对话框；诊断与日志挪到末尾并默认折叠 |
 | v1.10.0 | 听书不再莫名暂停（加了看门狗自愈）；书架把在读的书置顶并显示已读百分比；内置神经语音，男播音员终于是真男声 |
 | v1.9.1 | 单曲循环修好：播完会接着放，上一首 / 下一首能真正切歌 |
 | v1.9.0 | 歌词搜索修好三个真 bug：QQ 取词接口 404、两个源不互搜、同名翻唱打平 |

@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,8 +32,12 @@ import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -218,65 +223,87 @@ fun MusicPlayerScreen(
                 )
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(20.dp))
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            // ------------------------------------------------------- 播放区
+            // 整个下半区收进一张卡：播放控制 / 次要操作 / 音量归成一组，
+            // 跟上面那张歌词工具卡是同一套视觉语言，
+            // 不再是几个各自为政、上下悬着的块。
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                )
             ) {
-                // 播放模式：随机 / 单曲 / 列表，一个文字按钮点一下切一种
-                PlayModeButton(
-                    mode = state.playMode,
-                    onClick = { vm.cyclePlayMode() }
-                )
-                IconButton(onClick = { vm.prev() }, modifier = Modifier.size(56.dp)) {
-                    Icon(
-                        Icons.Filled.SkipPrevious,
-                        contentDescription = "上一首",
-                        modifier = Modifier.size(40.dp)
-                )
-                }
-                androidx.compose.material3.Button(
-                    onClick = { vm.toggle() },
-                    modifier = Modifier.size(72.dp),
-                    shape = CircleShape,
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    Icon(
-                        if (state.playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = if (state.playing) "暂停" else "播放",
-                        modifier = Modifier.size(40.dp)
-                    )
-                }
-                IconButton(onClick = { vm.next() }, modifier = Modifier.size(56.dp)) {
-                    Icon(
-                        Icons.Filled.SkipNext,
-                        contentDescription = "下一首",
-                        modifier = Modifier.size(40.dp)
-                    )
-                }
-            }
+                    // 播放控制：三个键等距排开，**播放键正好落在正中间**。
+                    //
+                    // 以前左边塞了个「随机」按钮，四个键挤在一行 ——
+                    // 播放键被顶得偏右，整行看着就是歪的。
+                    // 现在把次要操作挪到下面，主控制这一行只剩三个键，中轴才对得齐。
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { vm.prev() }, modifier = Modifier.size(56.dp)) {
+                            Icon(
+                                Icons.Filled.SkipPrevious,
+                                contentDescription = "上一首",
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
+                        Button(
+                            onClick = { vm.toggle() },
+                            modifier = Modifier.size(72.dp),
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Icon(
+                                if (state.playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (state.playing) "暂停" else "播放",
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
+                        IconButton(onClick = { vm.next() }, modifier = Modifier.size(56.dp)) {
+                            Icon(
+                                Icons.Filled.SkipNext,
+                                contentDescription = "下一首",
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
+                    }
 
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "点上面的按钮切换播放模式",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(Modifier.height(8.dp))
 
-            Spacer(Modifier.height(18.dp))
-            VolumeBar(context = context)
+                    // 次要操作：播放模式与播放队列是同一级别，同一套描边样式，两端对齐。
+                    // 整张卡里只有中间那个播放键是实心的 —— 主次一眼分明。
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PlayerMiniButton(
+                            icon = playModeIcon(state.playMode),
+                            text = state.playMode.label,
+                            onClick = { vm.cyclePlayMode() }
+                        )
+                        PlayerMiniButton(
+                            icon = Icons.Filled.QueueMusic,
+                            text = "播放队列",
+                            onClick = { showQueue = true }
+                        )
+                    }
 
-            Spacer(Modifier.height(18.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = { showQueue = true }) {
-                    Icon(
-                        Icons.Filled.QueueMusic,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("播放队列")
+                    Spacer(Modifier.height(8.dp))
+
+                    // 音量：喇叭图标 + 滑块，省掉一个飘在半空的文字标签
+                    VolumeBar(context = context)
                 }
             }
 
@@ -355,7 +382,13 @@ private fun SeekBar(state: MusicState, onSeek: (Long) -> Unit) {
     }
 }
 
-/** 系统媒体音量条 */
+/**
+ * 系统媒体音量条：**图标 + 滑块**。
+ *
+ * 以前上面飘着一个小小的「音量」两个字，下面才是滑块 ——
+ * 那个字既不挨着谁，也没说清是什么。现在换成喇叭图标，跟滑块并排，
+ * 意思自己就成立了，这一行也跟着矮下来一块。
+ */
 @Composable
 private fun VolumeBar(context: Context) {
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -367,12 +400,17 @@ private fun VolumeBar(context: Context) {
     val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).toFloat()
         .coerceAtLeast(1f)
 
-    Column(Modifier.fillMaxWidth()) {
-        Text(
-            "音量",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            Icons.Filled.VolumeUp,
+            contentDescription = "音量",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
         )
+        Spacer(Modifier.width(12.dp))
         Slider(
             value = volume.coerceIn(0f, maxVolume),
             onValueChange = {
@@ -383,7 +421,8 @@ private fun VolumeBar(context: Context) {
                     0
                 )
             },
-            valueRange = 0f..maxVolume
+            valueRange = 0f..maxVolume,
+            modifier = Modifier.weight(1f)
         )
     }
 }

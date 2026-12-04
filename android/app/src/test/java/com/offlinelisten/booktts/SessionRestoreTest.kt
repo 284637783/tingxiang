@@ -149,6 +149,28 @@ class SessionRestoreTest {
         assertNull(BookSessionCodec.decode("\t书名\t作者\t0\t章节\t0\t0\t0\t0"))
     }
 
+    @Test
+    fun `听书会话能记住退出时是不是正在朗读`() {
+        val snap = BookSessionSnapshot(bookId = "b1", wasPlaying = true)
+        val decoded = BookSessionCodec.decode(BookSessionCodec.encode(snap))
+        assertEquals(true, decoded?.wasPlaying)
+
+        val paused = BookSessionSnapshot(bookId = "b1", wasPlaying = false)
+        assertEquals(false, BookSessionCodec.decode(BookSessionCodec.encode(paused))?.wasPlaying)
+    }
+
+    @Test
+    fun `老版本写的九字段数据照样能读出来`() {
+        // 升级前写的数据只有 9 个字段。少一个字段不该让整段阅读进度作废 ——
+        // 第 10 个字段读不到就当成「没在播」。
+        val decoded = BookSessionCodec.decode("b1\t三体\t刘慈欣\t3\t第 4 章\t120\t900\t40\t30")
+        assertEquals("b1", decoded?.bookId)
+        assertEquals("三体", decoded?.bookTitle)
+        assertEquals(3, decoded?.chapterIndex)
+        assertEquals(120, decoded?.charDone)
+        assertEquals(false, decoded?.wasPlaying)
+    }
+
     // ------------------------------------------------------------ 章内断点
 
     private fun utterances(vararg texts: String): List<Utterance> =

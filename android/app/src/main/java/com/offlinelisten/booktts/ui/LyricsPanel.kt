@@ -1,12 +1,12 @@
 package com.offlinelisten.booktts.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,10 +30,13 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -47,8 +50,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.offlinelisten.booktts.core.music.LyricCandidate
 import com.offlinelisten.booktts.core.music.Lyrics
@@ -116,15 +121,20 @@ fun LyricsPanel(
 }
 
 /**
- * 歌词操作按钮条。
+ * 歌词工具区。
  *
- * 四个入口：联网搜 / 导入 .lrc / 粘贴 / 清除，
- * 再加上「提前 / 延后」两个微调按钮（歌词对不准的时候用）。
+ * 以前这里是四个平铺的按钮 + 一个开关 + 一行微调按钮，全都挤在同一个视觉层上：
+ *  - 四个按钮在 FlowRow 里放不下，被拆成「3 + 1」两行，「清除」孤零零掉到下一行；
+ *  - 「当前偏移 +0.0 秒」被行尾的按钮挤到换行，「秒」字单独占一行；
+ *  - 按钮底色、开关、说明文字互相打架，看不出主次。
  *
- * 以前这里全是纯文字，一眼看过去就是几行字 —— 既看不出是按钮，
- * 也说不清点了会发生什么。现在统一成「图标 + 文字 + 淡色底」。
+ * 现在收成一张卡，**分层**，每层只干一件事：
+ *  1. 拿歌词：搜（主操作）／导入／粘贴；「清除」是危险操作，挪到标题行右上角；
+ *  2. 新歌自动搜歌词的开关；
+ *  3. 歌词对不准时的微调：标题行（标题 + 当前偏移）+ 两个等宽按钮。
+ *
+ * 偏移数值单独占一行并右对齐，再也不会被挤到换行。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LyricsActionBar(
     hasLyrics: Boolean,
@@ -137,62 +147,178 @@ fun LyricsActionBar(
     onOffset: (Long) -> Unit,
     onAutoLyrics: (Boolean) -> Unit
 ) {
-    Column(Modifier.fillMaxWidth()) {
-        // 用 FlowRow：按钮多了自动换行，不会被挤到屏幕外面
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)
-        ) {
-            AppActionButton(Icons.Filled.Search, "搜歌词", onSearch)
-            AppActionButton(Icons.Filled.UploadFile, "导入 .lrc", onImport)
-            AppActionButton(Icons.Filled.ContentPaste, "粘贴", onPaste)
-            if (hasLyrics) {
-                AppActionButton(Icons.Filled.DeleteSweep, "清除", onClear, danger = true)
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Switch(
-                checked = autoLyrics,
-                onCheckedChange = onAutoLyrics
-            )
-            Text(
-                "新歌自动搜歌词（默认开，会联网）",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        if (hasLyrics) {
-            Spacer(Modifier.height(6.dp))
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+        )
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+
+            // ---------------------------------------------------------- 标题行
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "歌词同步",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    "歌词",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
                 )
-                AppActionButton(
-                    Icons.Filled.ArrowUpward, "提前 0.5 秒",
-                    onClick = { onOffset(500L) }, compact = true
+                // 「清除」放在标题行：危险操作不跟主操作抢位置，
+                // 也不会把工具行挤成两排。
+                if (hasLyrics) {
+                    TextButton(
+                        onClick = onClear,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.DeleteSweep,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "清除",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+
+            // ---------------------------------------------------------- 拿歌词
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                // 主操作：实心，一眼就知道该按哪个
+                Button(
+                    onClick = onSearch,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("搜歌词", style = MaterialTheme.typography.labelLarge)
+                }
+                LyricsToolButton(Icons.Filled.UploadFile, "导入", onImport)
+                LyricsToolButton(Icons.Filled.ContentPaste, "粘贴", onPaste)
+            }
+
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(Modifier.height(4.dp))
+
+            // ---------------------------------------------------------- 自动搜
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Switch(
+                    checked = autoLyrics,
+                    onCheckedChange = onAutoLyrics
                 )
-                AppActionButton(
-                    Icons.Filled.ArrowDownward, "延后 0.5 秒",
-                    onClick = { onOffset(-500L) }, compact = true
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "新歌自动搜歌词",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
-                    "当前偏移 ${if (offsetMs >= 0) "+" else ""}${(offsetMs / 1000.0)} 秒",
+                    "会联网",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
                 )
+            }
+
+            // ---------------------------------------------------------- 微调
+            if (hasLyrics) {
+                Spacer(Modifier.height(4.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(Modifier.height(4.dp))
+
+                // 标题行：左边标题，右边当前偏移（单独一行，绝不换行）
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "歌词同步",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "当前 ${formatOffset(offsetMs)} 秒",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LyricsToolButton(
+                        icon = Icons.Filled.ArrowUpward,
+                        text = "提前 0.5 秒",
+                        onClick = { onOffset(500L) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    LyricsToolButton(
+                        icon = Icons.Filled.ArrowDownward,
+                        text = "延后 0.5 秒",
+                        onClick = { onOffset(-500L) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
     }
 }
+
+/**
+ * 歌词工具区里的次级按钮：**描边 + 图标 + 文字**。
+ *
+ * 比主色实心按钮弱一档，所以不会跟「搜歌词」抢注意力。
+ */
+@Composable
+private fun LyricsToolButton(
+    icon: ImageVector,
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    OutlinedButton(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** 把偏移毫秒格式化成带符号的秒数，例如 +0.5 / -1.0 */
+private fun formatOffset(offsetMs: Long): String =
+    String.format(java.util.Locale.US, "%+.1f", offsetMs / 1000.0)
 
 /**
  * 联网搜歌词的弹窗。

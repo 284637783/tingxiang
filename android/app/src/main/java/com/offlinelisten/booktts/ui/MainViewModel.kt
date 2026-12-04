@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import com.offlinelisten.booktts.core.player.EngineDiagnostics
 import com.offlinelisten.booktts.core.player.PlayerController
 import com.offlinelisten.booktts.core.player.PlayerState
+import com.offlinelisten.booktts.core.player.PlaybackEventLog
 import com.offlinelisten.booktts.core.store.Book
 import com.offlinelisten.booktts.core.tts.TtsEngineInfo
 import com.offlinelisten.booktts.core.tts.VoiceInfo
@@ -169,6 +170,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 引擎诊断报告（纯文本，可复制） */
     fun engineReport(): String = controller.engineReport()
+
+    /** 播放事件日志（纯文本，可复制） */
+    fun playbackEventLog(): String = PlaybackEventLog.asText()
+
+    /** 清空播放事件日志 */
+    fun clearPlaybackEventLog() = PlaybackEventLog.clear()
 
     /** 试听指定音色（不会改动当前选择） */
     fun previewVoice(name: String) = controller.previewVoice(name)

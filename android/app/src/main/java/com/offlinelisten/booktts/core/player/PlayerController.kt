@@ -2,10 +2,15 @@ package com.offlinelisten.booktts.core.player
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.PlaybackParams
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.offlinelisten.booktts.core.parser.ParsedBook
 import com.offlinelisten.booktts.core.parser.ParserRegistry
@@ -231,6 +236,85 @@ class PlayerController(private val context: Context) {
         }
     }
 
+    // ---------------------------------------------------------------- 音频焦点
+
+    /**
+     * 系统音频管理器。
+     *
+     * 听书这条链路以前**从不申请音频焦点**（音乐那条链路却申请了）。
+     * 后果就是：车机蓝牙一连上、导航一播报、系统一来电，
+     * 系统会把音频焦点收走，MediaPlayer 被悄悄暂停 ——
+     * 而完成回调不会再触发，状态机就永远停在「正在朗读」。
+     *
+     * 看门狗里那句「正播着突然停了，最常见的成因是系统把音频焦点收走了」
+     * 说明这个成因早就被想到了，只是听书这条链路一直没补上焦点处理。
+     * 现在跟音乐那条链路对齐：持有焦点，被抢时记住意图，焦点回来自己续上。
+     */
+    private val audioManager: AudioManager? =
+        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    /** Android 8 以上的焦点请求对象 */
+    private var focusRequest: AudioFocusRequest? = null
+
+    /**
+     * 焦点被临时收走时，是否应该在焦点回来后自动续播。
+     *
+     * 只有「本来就在播」才需要续 —— 用户自己按了暂停的，不能被偷偷恢复。
+     */
+    private var resumeOnFocusGain = false
+
+    /**
+     * 当前是不是「因为音频焦点被临时收走而暂停中」。
+     *
+     * 这段时间里看门狗要**完全闭嘴**：否则它会把这段刻意的安静
+     * 误判成「调度卡死」，反过来把声音又推起来 —— 打电话的时候外放就很难堪。
+     */
+    private var focusSuspended = false
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        // 焦点回调不一定在主线程，统一回主线程再动状态
+        main.post { handleAudioFocusChange(change) }
+    }
+
+    // ---------------------------------------------------------------- 唤醒锁
+
+    /**
+     * 播放期间持有的 PARTIAL_WAKE_LOCK。
+     *
+     * 息屏之后 CPU 会进入休眠，合成线程和看门狗会**跟着一起停摆** ——
+     * 结果就是「开着开着没声了」，而且看门狗自己也没电了，救不回来。
+     * 这在开车听书这种全程息屏的场景里几乎必然发生。
+     *
+     * 持锁期间 CPU 不睡，合成和自愈都能照常进行。
+     */
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * 同一句连续几次「播放器起播失败」。
+     *
+     * 播放器报错最常见的成因不是文件坏了，而是**音频路由变了**
+     * （车机蓝牙连上/断开、USB 转接线拔插、系统换输出设备）。
+     * 这种情况下文件是好的，原地重新 prepare 一下就能接着响，
+     * 不该一上来就删缓存、改走 TTS 直读。
+     */
+    private var playbackRetryCount = 0
+
+    /**
+     * 上一次尝试重新拉起前台服务的时刻。
+     *
+     * 看门狗每两秒查一次，要是服务拉不起来（后台启动被限制），
+     * 不节流的话日志会被同一条刷爆，真正有用的记录全被冲掉。
+     */
+    private var lastServiceRestartAt = 0L
+
+    /**
+     * 「进程被回收后要自动接着播」的待办标记。
+     *
+     * 服务被系统重建时，控制器是全新的单例 —— 书还在后台解析，
+     * 得等解析完才能接着播，所以先记下来，解析完成时再兑现。
+     */
+    private var pendingAutoResume = false
+
     // ---------------------------------------------------------------- 合成队列
 
     /**
@@ -260,6 +344,7 @@ class PlayerController(private val context: Context) {
     private val prefetchCount: Int get() = if (tts.usingNeural) 3 else 2
 
     init {
+        PlaybackEventLog.init(appContext)
         tts.onUtteranceDone = { id -> onEngineDone(id) }
         tts.onUtteranceError = { id -> onEngineError(id) }
         _state.value = _state.value.copy(
@@ -369,7 +454,35 @@ class PlayerController(private val context: Context) {
                 ensureChapterOffsets(target, parsed)
                 loadChapter(snap.chapterIndex, snap.charDone)
                 _state.value = _state.value.copy(chapterCount = parsed.chapters.size)
+                // 进程被回收过、服务被系统重建：书解析好了，接着往下读
+                if (pendingAutoResume) {
+                    pendingAutoResume = false
+                    PlaybackEventLog.log("服务", "书已重新解析，自动接着朗读")
+                    play()
+                }
             }
+        }
+    }
+
+    /**
+     * 进程被系统回收之后，前台服务被重新拉起来时的补救。
+     *
+     * 场景：开车听书时系统把进程回收了。服务是 START_STICKY，系统会重建它，
+     * 但控制器是进程内的单例 —— 进程一死，读到哪儿、正在放哪一句全都没了。
+     *
+     * 靠持久化的会话快照里「上次退出时正在播」这个标记，
+     * 重新解析完书之后接着往下读 —— 用户不用管，耳朵里又是连续的朗读。
+     */
+    fun resumeAfterProcessRestart() {
+        val snap = session.loadBook() ?: return
+        if (!snap.wasPlaying) return
+        if (snap.bookId.isBlank()) return
+        PlaybackEventLog.log("服务", "进程被回收后服务被重建，按上次的位置自动接着播")
+        pendingAutoResume = true
+        // 书可能已经解析好了（同一进程里服务被重建的情况），那就直接播
+        if (chapters.isNotEmpty() && book?.id == snap.bookId) {
+            pendingAutoResume = false
+            play()
         }
     }
 
@@ -387,7 +500,8 @@ class PlayerController(private val context: Context) {
                 charDone = st.charDone,
                 charTotal = st.charTotal,
                 utteranceCount = st.utteranceCount,
-                chapterCount = st.chapterCount
+                chapterCount = st.chapterCount,
+                wasPlaying = st.playing
             )
         )
     }
@@ -550,10 +664,21 @@ class PlayerController(private val context: Context) {
         // 避免和音乐同时出声
         com.offlinelisten.booktts.core.music.MusicController.peek()?.pause()
         _state.value = _state.value.copy(playing = true, error = "")
+        // 先拿到音频焦点再出声：没有焦点，别人一来电、一播导航，
+        // 系统就会把声音悄悄掐掉，而我们的状态机还以为自己在播。
+        requestAudioFocus()
+        // 息屏后 CPU 会休眠，合成线程和看门狗会跟着停摆 —— 持个唤醒锁防住这个。
+        acquireWakeLock()
         startService()
         // 每次开播都重新拉起前台服务（哪怕它已经在跑），
         // 同时把看门狗点上 —— 息屏、切后台被系统回收后能有条路自己爬回来。
         startWatchdog()
+        PlaybackEventLog.log(
+            "播放",
+            "开始播放《${_state.value.bookTitle}》第 ${_state.value.chapterIndex + 1} 章"
+        )
+        // 记下「正在播」：万一进程被系统回收，服务重建后要靠它接着播
+        persistSession()
         pump()
     }
 
@@ -561,6 +686,12 @@ class PlayerController(private val context: Context) {
         _state.value = _state.value.copy(playing = false)
         stopWatchdog()
         stopSpeaking()
+        resumeOnFocusGain = false
+        focusSuspended = false
+        releaseWakeLock()
+        abandonAudioFocus()
+        PlaybackEventLog.log("播放", "暂停")
+        persistSession()
     }
 
     fun toggle() {
@@ -601,7 +732,10 @@ class PlayerController(private val context: Context) {
         persistSession()
         if (andPlay) {
             _state.value = _state.value.copy(playing = true, error = "")
+            requestAudioFocus()
+            acquireWakeLock()
             startService()
+            startWatchdog()
             pump()
         }
     }
@@ -1445,6 +1579,26 @@ class PlayerController(private val context: Context) {
         try {
             val mp = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
             mp.reset()
+            // 音频属性：
+            // - USAGE_MEDIA：走媒体通道，车机蓝牙能接管
+            // - CONTENT_TYPE_SPEECH：这是「说话」不是「音乐」。
+            //   系统对语音类内容的打断处理更温和（导航播报、来电时更倾向于压低而不是掐断）。
+            try {
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+            } catch (e: Throwable) {
+                // 设不上就用默认值
+            }
+            // 播放器自己也持一份唤醒锁：合成间隙 CPU 一休眠，声音同样会断
+            try {
+                mp.setWakeMode(appContext, PowerManager.PARTIAL_WAKE_LOCK)
+            } catch (e: Throwable) {
+                // 忽略
+            }
             mp.setOnPreparedListener {
                 // 语速与音调都在播放层生效，与 TTS 引擎无关
                 val speedBefore = playbackSpeedSupported
@@ -1576,6 +1730,8 @@ class PlayerController(private val context: Context) {
         currentSynthId = null
         lastObservedPlaying = false
         stallCount = 0
+        // 正常播完，说明这一句的文件没问题 —— 播放器重试计数归零
+        playbackRetryCount = 0
         lastProgressAt = System.currentTimeMillis()
         utteranceIndex += 1
         charDone += u?.text?.length ?: 0
@@ -1621,6 +1777,28 @@ class PlayerController(private val context: Context) {
         }
         val prof = profile()
         val plan = planFor(uu, prof)
+        // 播放器的错误**绝大多数不是文件坏了**，而是音频路由变了：
+        // 车机蓝牙连上/断开、USB 转接线拔插、系统切换输出设备，
+        // 都会让 MediaPlayer 报 MEDIA_ERROR_UNKNOWN，而文件本身好好的。
+        //
+        // 这种情况下原地重新 prepare 一下就能接着响。
+        // 以前一上来就删缓存 + 改走 TTS 直读，等于每次路由抖动都把预合成队列冲掉、
+        // 把播放层的变速变调也丢了 —— 听起来就是「听着听着卡一下」。
+        if (playbackRetryCount < 2 && cache.has(plan.key)) {
+            playbackRetryCount += 1
+            PlaybackEventLog.log(
+                "播放",
+                "播放器报错 what=$what extra=$extra，文件完好，原地重试第 ${playbackRetryCount} 次"
+            )
+            lastProgressAt = System.currentTimeMillis()
+            main.post { pump() }
+            return
+        }
+        playbackRetryCount = 0
+        PlaybackEventLog.log(
+            "播放",
+            "播放器报错 what=$what extra=$extra，重试用尽，删掉缓存重新合成"
+        )
         // 缓存里这份文件很可能是不完整的，删掉它，下次重新合成
         try {
             cache.remove(plan.key)
@@ -1753,6 +1931,7 @@ class PlayerController(private val context: Context) {
         lastObservedPlaying = false
         val next = _state.value.chapterIndex + 1
         if (next < chapters.size && settings.autoNextChapter) {
+            PlaybackEventLog.log("章节", "本章读完，自动切到第 ${next + 1} 章")
             loadChapter(next)
             main.postDelayed({ pump() }, 200L)
         } else {
@@ -1760,6 +1939,9 @@ class PlayerController(private val context: Context) {
             saveProgress(true)
             stopWatchdog()
             stopService()
+            releaseWakeLock()
+            abandonAudioFocus()
+            PlaybackEventLog.log("章节", "全书读完，停止播放")
         }
     }
 
@@ -1838,6 +2020,9 @@ class PlayerController(private val context: Context) {
      */
     private fun checkWatchdog() {
         if (!_state.value.playing) return
+        // 因为音频焦点被收走而刻意安静着 —— 这不是卡死，看门狗别插手，
+        // 否则来电的时候看门狗会反过来把声音推起来。
+        if (focusSuspended) return
         val now = System.currentTimeMillis()
         val alive = try {
             mediaPlayer?.isPlaying == true
@@ -1862,9 +2047,27 @@ class PlayerController(private val context: Context) {
         )
         when (verdict.action) {
             PlaybackWatchdog.Action.NONE -> Unit
-            PlaybackWatchdog.Action.RESUME_SYNTH -> recoverSynthStall()
-            PlaybackWatchdog.Action.RESUME_PLAYBACK -> recoverPlaybackStall()
-            PlaybackWatchdog.Action.RESTART_ALL -> recoverScheduleStall()
+            PlaybackWatchdog.Action.RESUME_SYNTH -> {
+                PlaybackEventLog.log("自愈", "合成卡死：${verdict.reason}")
+                recoverSynthStall()
+            }
+            PlaybackWatchdog.Action.RESUME_PLAYBACK -> {
+                PlaybackEventLog.log("自愈", "播放卡死：${verdict.reason}")
+                recoverPlaybackStall()
+            }
+            PlaybackWatchdog.Action.RESTART_ALL -> {
+                PlaybackEventLog.log("自愈", "调度卡死：${verdict.reason}")
+                recoverScheduleStall()
+            }
+        }
+
+        // 前台服务被系统杀掉的话，通知和锁屏控制会整个消失，播放也可能跟着断。
+        // 「还在播但服务没了」—— 把服务拉回来。
+        // 15 秒节流一次：拉不起来时别把日志刷爆。
+        if (!serviceStarted && now - lastServiceRestartAt > 15_000L) {
+            lastServiceRestartAt = now
+            PlaybackEventLog.log("服务", "播放中但前台服务已丢失，重新拉起")
+            startService()
         }
     }
 
@@ -1978,6 +2181,148 @@ class PlayerController(private val context: Context) {
         main.post { pump() }
     }
 
+    // ---------------------------------------------------------------- 音频焦点 / 唤醒锁
+
+    /**
+     * 申请音频焦点。
+     *
+     * 拿不到焦点也不能把播放搞挂 —— 焦点只是「别被别的应用打断」的前提，
+     * 拿不到就照样播，只是更容易被抢。所以失败时按「当作拿到了」处理，只记一条日志。
+     */
+    private fun requestAudioFocus(): Boolean {
+        val am = audioManager ?: return true
+        return try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                // 不要「延迟给焦点」：延迟期间是完全没有声音的
+                .setAcceptsDelayedFocusGain(false)
+                // 只要压低音量（duck）就继续播，不要整段停掉
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(focusListener, main)
+                .build()
+            focusRequest = req
+            val r = am.requestAudioFocus(req)
+            if (r != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                PlaybackEventLog.log("焦点", "申请音频焦点被拒（result=$r），仍然继续播放")
+            }
+            r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } catch (e: Throwable) {
+            PlaybackEventLog.log("焦点", "申请音频焦点出错：${e.message}")
+            true
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            focusRequest?.let { am.abandonAudioFocusRequest(it) }
+        } catch (e: Throwable) {
+            // 忽略
+        }
+        focusRequest = null
+    }
+
+    /**
+     * 音频焦点变化。
+     *
+     * - LOSS（永久）：别的应用要长时间占着声音 —— 真的停。
+     * - LOSS_TRANSIENT（临时）：来电、导航播报 —— 声音先让出来，
+     *   但**保持「正在播放」这个状态**，焦点回来接着走。
+     * - CAN_DUCK：只是要压低音量，系统自己会处理。
+     * - GAIN：焦点回来了 —— 如果之前是临时丢的，自动续上。
+     */
+    private fun handleAudioFocusChange(change: Int) {
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                PlaybackEventLog.log("焦点", "永久失去音频焦点，停止播放")
+                resumeOnFocusGain = false
+                pause()
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (!_state.value.playing) return
+                if (pendingSpeakId != null) {
+                    // 引擎正在**直接朗读**这一句 —— 这时候打断它等于把话说到一半掐掉。
+                    // 而且系统 TTS 引擎自己也会去申请焦点，别把自己绕进去。
+                    PlaybackEventLog.log("焦点", "临时失去音频焦点，但引擎正在直接朗读，不打断")
+                    return
+                }
+                PlaybackEventLog.log("焦点", "临时失去音频焦点（来电 / 导航播报），等待焦点回来")
+                resumeOnFocusGain = true
+                suspendForFocus()
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                PlaybackEventLog.log("焦点", "被要求压低音量（临时），继续播放")
+            }
+
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (resumeOnFocusGain) {
+                    resumeOnFocusGain = false
+                    PlaybackEventLog.log("焦点", "音频焦点回来，自动续播")
+                    resumeAfterFocus()
+                }
+            }
+        }
+    }
+
+    /**
+     * 焦点被临时收走：把声音停掉，但**保持「正在播放」这个状态**。
+     *
+     * 这样界面不会跳成「已暂停」，焦点回来时直接接着往下走；
+     * 看门狗也不会把这段空档误判成卡死。
+     */
+    private fun suspendForFocus() {
+        focusSuspended = true
+        speaking = false
+        currentSynthId = null
+        pendingSpeakId = null
+        dropSynthJobs(stopEngine = true)
+        try {
+            mediaPlayer?.pause()
+        } catch (e: Throwable) {
+            // 忽略
+        }
+        _state.value = _state.value.copy(preparing = false)
+        lastProgressAt = System.currentTimeMillis()
+    }
+
+    /** 焦点回来了：从当前这一句继续。 */
+    private fun resumeAfterFocus() {
+        focusSuspended = false
+        if (!_state.value.playing) return
+        lastProgressAt = System.currentTimeMillis()
+        main.post { pump() }
+    }
+
+    /** 播放期间持有唤醒锁，防止息屏后 CPU 休眠把合成和看门狗一起停掉。 */
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        try {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tingxiang:playback")
+            wl.setReferenceCounted(false)
+            // 4 小时是兜底上限：万一异常路径忘了释放，也不会一直占着
+            wl.acquire(4 * 60 * 60 * 1000L)
+            wakeLock = wl
+        } catch (e: Throwable) {
+            // 拿不到锁不影响播放，只是自愈能力差一点
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (e: Throwable) {
+            // 忽略
+        }
+        wakeLock = null
+    }
+
     private fun startService() {
         serviceStarted = true
         try {
@@ -2030,6 +2375,8 @@ class PlayerController(private val context: Context) {
     fun release() {
         stopWatchdog()
         stopSpeaking()
+        releaseWakeLock()
+        abandonAudioFocus()
         try {
             mediaPlayer?.release()
         } catch (e: Throwable) {

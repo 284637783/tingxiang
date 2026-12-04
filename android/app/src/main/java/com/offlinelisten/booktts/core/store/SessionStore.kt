@@ -24,7 +24,15 @@ data class BookSessionSnapshot(
     /** 本章朗读单元总数 */
     val utteranceCount: Int = 0,
     /** 全书章节数 */
-    val chapterCount: Int = 0
+    val chapterCount: Int = 0,
+    /**
+     * 上次退出时是不是**正在朗读**。
+     *
+     * 进程被系统回收后，前台服务会被重新拉起来（START_STICKY），
+     * 但控制器是进程内的单例 —— 进程一死，「读到哪儿」这些内存状态全没了。
+     * 靠这个标记才能在重建之后接着往下读，而不是让用户手动再点一次播放。
+     */
+    val wasPlaying: Boolean = false
 )
 
 /**
@@ -37,7 +45,13 @@ data class BookSessionSnapshot(
  */
 object BookSessionCodec {
 
-    /** 字段个数 */
+    /**
+     * 字段个数。
+     *
+     * 保持 9 而不是 10：老版本写的数据只有 9 个字段，
+     * 少一个字段不该让整段阅读进度作废 —— 第 10 个字段（wasPlaying）
+     * 是可选的，读不到就当成「没在播」。
+     */
     private const val FIELDS = 9
 
     fun encode(snap: BookSessionSnapshot): String = listOf(
@@ -49,7 +63,8 @@ object BookSessionCodec {
         snap.charDone.toString(),
         snap.charTotal.toString(),
         snap.utteranceCount.toString(),
-        snap.chapterCount.toString()
+        snap.chapterCount.toString(),
+        if (snap.wasPlaying) "1" else "0"
     ).joinToString("\t")
 
     /** 解析；数据不认识或坏了就返回 null（调用方按「没有历史」处理） */
@@ -68,7 +83,8 @@ object BookSessionCodec {
             charDone = p[5].toIntOrNull()?.coerceAtLeast(0) ?: 0,
             charTotal = p[6].toIntOrNull()?.coerceAtLeast(0) ?: 0,
             utteranceCount = p[7].toIntOrNull()?.coerceAtLeast(0) ?: 0,
-            chapterCount = p[8].toIntOrNull()?.coerceAtLeast(0) ?: 0
+            chapterCount = p[8].toIntOrNull()?.coerceAtLeast(0) ?: 0,
+            wasPlaying = p.getOrNull(9) == "1"
         )
     }
 

@@ -17,6 +17,7 @@ import com.offlinelisten.booktts.MainActivity
 import com.offlinelisten.booktts.R
 import com.offlinelisten.booktts.core.player.PlayerController
 import com.offlinelisten.booktts.core.player.PlayerState
+import com.offlinelisten.booktts.core.player.PlaybackEventLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -78,6 +79,12 @@ class PlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
+        // intent 为 null = 进程被杀之后系统重新拉起了服务（START_STICKY）。
+        // 这时进程里的控制器是全新的，得靠持久化的会话快照接着往下播，
+        // 否则用户会发现「开着开着就没声了，必须手动再点一次播放」。
+        if (intent == null) {
+            controller?.resumeAfterProcessRestart()
+        }
         if (action == Intent.ACTION_MEDIA_BUTTON) {
             mediaSession?.let { session ->
                 try {
@@ -110,7 +117,32 @@ class PlaybackService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * 用户把应用从最近任务里划掉了。
+     *
+     * 如果还在播，就得把服务拉回来 —— 否则系统会认为「用户不想听了」，
+     * 连前台服务一起收走，播放就断在中间。
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val st = controller?.state?.value
+        if (st != null && st.playing) {
+            PlaybackEventLog.log("服务", "应用被从最近任务划掉，但仍在播放，重新拉起服务")
+            try {
+                val intent = Intent(this, PlaybackService::class.java)
+                androidx.core.content.ContextCompat.startForegroundService(this, intent)
+            } catch (e: Throwable) {
+                // 忽略
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        val st = controller?.state?.value
+        PlaybackEventLog.log(
+            "服务",
+            "前台服务被销毁（当时 playing=${st?.playing}，章节=${st?.chapterTitle.orEmpty()}）"
+        )
         scope.cancel()
         mediaSession?.setActive(false)
         mediaSession?.release()

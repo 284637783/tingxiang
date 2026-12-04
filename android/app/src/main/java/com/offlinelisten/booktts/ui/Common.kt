@@ -1,6 +1,7 @@
 package com.offlinelisten.booktts.ui
 
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -37,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -299,6 +301,51 @@ fun PlayModeButton(
         Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
         Text(mode.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+    }
+}
+
+/** 播放模式对应的图标（供需要拆开用的地方，比如和别的按钮并排时） */
+@Composable
+fun playModeIcon(mode: PlayMode): ImageVector = when (mode) {
+    PlayMode.SHUFFLE -> Icons.Filled.Shuffle
+    PlayMode.ONE -> Icons.Filled.RepeatOne
+    PlayMode.ALL -> Icons.Filled.Repeat
+}
+
+/**
+ * 播放器里的**次要操作**按钮：描边 + 图标 + 文字。
+ *
+ * 播放模式和「播放队列」是同一级别的次要操作，必须长得一样 ——
+ * 一个是实心胶囊、另一个是纯文字，一眼看过去就是乱的。
+ *
+ * 统一成描边样式还有个好处：整个播放器里**只有中间那个播放键是实心的**，
+ * 主次一眼分明，不会抢焦点。
+ */
+@Composable
+fun PlayerMiniButton(
+    icon: ImageVector,
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    OutlinedButton(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        colors = ButtonDefaults.outlinedButtonColors(
+            contentColor = MaterialTheme.colorScheme.primary
+        )
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text,
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

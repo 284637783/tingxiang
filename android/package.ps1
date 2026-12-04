@@ -2,7 +2,7 @@
   Package deliverables.
 
   Produces (in the workspace root):
-    offlinelisten-v1.10.0.apk        the signed release APK
+    offlinelisten-v1.10.5.apk        the signed release APK
     Mate70OfflineListen-Android-source.zip   the Android source code
 
   NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads .ps1 as ANSI
@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $apkSrc = Join-Path $root 'app\build\outputs\apk\release\app-release.apk'
-$apkOut = Join-Path $OutDir 'offlinelisten-v1.10.0.apk'
+$apkOut = Join-Path $OutDir 'offlinelisten-v1.10.5.apk'
 $zipOut = Join-Path $OutDir 'Mate70OfflineListen-Android-source.zip'
 
 if (-not (Test-Path $apkSrc)) {
