@@ -74,6 +74,19 @@ class TtsEngine(private val context: Context) {
     var neuralSid: Int = -1
         private set
 
+    /**
+     * 当前引擎的合成是不是「天然就慢」。
+     *
+     * 系统引擎合成一句要 0.3~3 秒；内置神经语音要**真跑一次推理**，
+     * 一段话可能要几十秒。
+     *
+     * 看门狗的「合成卡死」阈值必须按这个区分 —— 否则会把正常的慢合成当成卡死，
+     * 一遍遍杀掉重来。表现出来就是**同一句话反复重播**，而且旧的那次推理
+     * 还在后台跑，两个进程往同一个缓存文件里写，文件写坏了就走「直接朗读」兜底，
+     * 于是同一句被念两遍。
+     */
+    val synthesisIsSlow: Boolean get() = usingNeural
+
     /** 内置神经语音是否已经就绪（模型解压并初始化完成） */
     val neuralAvailable: Boolean get() = neural.ready
 
@@ -107,6 +120,8 @@ class TtsEngine(private val context: Context) {
         }
         neuralSid = sid
         usingNeural = true
+        // 内置神经语音只认纯文本，SSML 一律不发
+        setSsmlSupport(SsmlSupport.NO)
         val name = NeuralSpeakers.voiceName(sid)
         voiceId = name
         actualVoiceName = name
@@ -166,6 +181,90 @@ class TtsEngine(private val context: Context) {
     var onUtteranceDone: ((String) -> Unit)? = null
     var onUtteranceError: ((String) -> Unit)? = null
 
+    // ---------------------------------------------------------------- SSML 支持探测
+
+    /**
+     * 当前引擎认不认 SSML 标签。
+     *
+     * 认的引擎会把 `<speak>` `<voice gender>` `<phoneme>` `<break>` 解析成语音指令；
+     * 不认的引擎**把标签名当普通文字念出来** —— `<speak>` 就是「speak 小于」，
+     * `</speak>` 就是「speak 大于」。
+     *
+     * 用户听到的「书里怎么老是冒出 speak 小于 / speak 大于」就是这么来的：
+     * 那些标签是**应用自己加上去的**，跟书里的内容没关系。
+     *
+     * 所以这里主动探测一次，不认就绝不发标签。
+     */
+    @Volatile
+    var ssmlSupport: SsmlSupport = SsmlSupport.UNKNOWN
+        private set
+
+    /** 探测结果出来时回调（主线程），上层用来刷新界面 */
+    var onSsmlSupportChanged: ((SsmlSupport) -> Unit)? = null
+
+    private var ssmlProbeId: String? = null
+    private var ssmlProbeFile: File? = null
+
+    /**
+     * 探测当前引擎是否支持 SSML。
+     *
+     * 合成一段带标签的短音频，量一下时长：引擎要是把标签念出来了，
+     * 时长会明显变长。结论会写进 [ssmlSupport]，并回调 [onSsmlSupportChanged]。
+     */
+    fun probeSsmlSupport() {
+        if (usingNeural) {
+            // 内置神经语音是自己跑推理的，只认纯文本
+            setSsmlSupport(SsmlSupport.NO)
+            return
+        }
+        val t = tts ?: return
+        if (!isReady) return
+        val f = File(context.cacheDir, "ssml-probe.wav")
+        try {
+            if (f.exists()) f.delete()
+        } catch (e: Throwable) {
+            // 忽略
+        }
+        val id = "probe_ssml_${System.currentTimeMillis()}"
+        ssmlProbeId = id
+        ssmlProbeFile = f
+        try {
+            val params = Bundle()
+            params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id)
+            if (t.synthesizeToFile(SsmlProbe.PROBE_TEXT, params, f, id) != TextToSpeech.SUCCESS) {
+                ssmlProbeId = null
+                ssmlProbeFile = null
+            }
+        } catch (e: Throwable) {
+            ssmlProbeId = null
+            ssmlProbeFile = null
+        }
+    }
+
+    private fun setSsmlSupport(value: SsmlSupport) {
+        if (ssmlSupport == value) return
+        ssmlSupport = value
+        main.post { onSsmlSupportChanged?.invoke(value) }
+    }
+
+    /** 探测音频回来了：量时长、定结论。 */
+    private fun finishSsmlProbe() {
+        val f = ssmlProbeFile
+        ssmlProbeId = null
+        ssmlProbeFile = null
+        val dur = try {
+            f?.let { WavProbe.durationMs(it) }
+        } catch (e: Throwable) {
+            null
+        }
+        setSsmlSupport(SsmlProbe.verdict(dur))
+        try {
+            f?.delete()
+        } catch (e: Throwable) {
+            // 忽略
+        }
+    }
+
     fun init(onReady: (Boolean) -> Unit) {
         if (initRequested) {
             onReady(isReady)
@@ -216,6 +315,9 @@ class TtsEngine(private val context: Context) {
             refreshActualVoice(t)
             t.setOnUtteranceProgressListener(progressListener)
             isReady = true
+            // 引擎好了就探一次 SSML —— 认不认标签，决定了后面会不会听到
+            // 「speak 小于」「speak 大于」这种莫名其妙的东西。
+            probeSsmlSupport()
         } catch (e: Throwable) {
             isReady = false
             failureReason = "TTS 配置失败：${e.message ?: e.javaClass.simpleName}"
@@ -339,6 +441,8 @@ class TtsEngine(private val context: Context) {
             // 切回系统引擎了，把神经引擎的状态复位
             usingNeural = false
             neuralSid = -1
+            // 之前用的是内置神经语音（判成不支持 SSML），现在换回系统引擎要重新探一次
+            if (ssmlSupport == SsmlSupport.NO) probeSsmlSupport()
         }
         return ok
     }
@@ -379,6 +483,8 @@ class TtsEngine(private val context: Context) {
             // 换引擎等于换一整套音色，内置神经语音的状态也要复位
             usingNeural = false
             neuralSid = -1
+            // 新引擎的 SSML 能力要重新探
+            setSsmlSupport(SsmlSupport.UNKNOWN)
             try {
                 val listener = TextToSpeech.OnInitListener { status ->
                     main.post enginePost@{
@@ -546,6 +652,13 @@ class TtsEngine(private val context: Context) {
         } catch (e: Throwable) {
             // 忽略
         }
+        // 内置神经语音的「直接朗读」用的是它自己的播放器，
+        // 系统引擎的 stop() 管不到 —— 不单独停的话，暂停和切书都停不下声音。
+        try {
+            neural.stopSpeaking()
+        } catch (e: Throwable) {
+            // 忽略
+        }
     }
 
     fun shutdown() {
@@ -570,6 +683,11 @@ class TtsEngine(private val context: Context) {
                 if (id.startsWith("preview_")) {
                     main.post { restorePreviewVoice() }
                 }
+                // SSML 探测任务：自己处理完就不要再往上抛了
+                if (id == ssmlProbeId) {
+                    finishSsmlProbe()
+                    return@let
+                }
                 onUtteranceDone?.invoke(id)
             }
         }
@@ -577,11 +695,28 @@ class TtsEngine(private val context: Context) {
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onError(utteranceId: String?) {
-            utteranceId?.let { onUtteranceError?.invoke(it) }
+            utteranceId?.let { id ->
+                if (id == ssmlProbeId) {
+                    ssmlProbeId = null
+                    ssmlProbeFile = null
+                    // 测不出来 = 不知道 = 按不支持处理（安全第一）
+                    setSsmlSupport(SsmlSupport.UNKNOWN)
+                    return@let
+                }
+                onUtteranceError?.invoke(id)
+            }
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
-            utteranceId?.let { onUtteranceError?.invoke(it) }
+            utteranceId?.let { id ->
+                if (id == ssmlProbeId) {
+                    ssmlProbeId = null
+                    ssmlProbeFile = null
+                    setSsmlSupport(SsmlSupport.UNKNOWN)
+                    return@let
+                }
+                onUtteranceError?.invoke(id)
+            }
         }
     }
 }

@@ -27,6 +27,7 @@ import com.offlinelisten.booktts.core.text.Utterance
 import com.offlinelisten.booktts.core.text.UtteranceKind
 import com.offlinelisten.booktts.core.text.VoiceProfile
 import com.offlinelisten.booktts.core.tts.NeuralSpeakers
+import com.offlinelisten.booktts.core.tts.SsmlSupport
 import com.offlinelisten.booktts.core.tts.TtsEngine
 import com.offlinelisten.booktts.core.tts.TtsEngineInfo
 import com.offlinelisten.booktts.core.tts.TtsEngines
@@ -107,7 +108,14 @@ data class PlayerState(
     /** 音色相关的提示（例如引擎里没识别出男声音色） */
     val voiceHint: String = "",
     /** 引擎**实际**在用的音色名（界面如实显示，方便核对是不是真的换了） */
-    val voiceName: String = ""
+    val voiceName: String = "",
+    /**
+     * 当前引擎认不认 SSML 标签。
+     *
+     * 不认的话，标签会被当普通文字念出来（`<speak>` → 「speak 小于」），
+     * 所以这个值为「不支持」时，应用会自动关掉 SSML 相关功能。
+     */
+    val ssmlSupport: SsmlSupport = SsmlSupport.UNKNOWN
 )
 
 /**
@@ -347,6 +355,16 @@ class PlayerController(private val context: Context) {
         PlaybackEventLog.init(appContext)
         tts.onUtteranceDone = { id -> onEngineDone(id) }
         tts.onUtteranceError = { id -> onEngineError(id) }
+        // 引擎的 SSML 能力探测出结果了，刷新状态，界面上如实显示
+        tts.onSsmlSupportChanged = { support ->
+            _state.value = _state.value.copy(ssmlSupport = support)
+            if (!support.usable && settings.useSsml) {
+                PlaybackEventLog.log(
+                    "引擎",
+                    "当前引擎不支持 SSML，已自动关闭（否则会把 <speak> 念成「speak 小于」）"
+                )
+            }
+        }
         _state.value = _state.value.copy(
             speed = settings.speed,
             pitch = settings.pitch,
@@ -558,6 +576,9 @@ class PlayerController(private val context: Context) {
         utteranceIndex = 0
         charDone = 0
         charTotal = 0
+        // 作废还在后台算的章节结果：否则它算完会把已经关掉的书又填回来
+        chapterLoadToken++
+        chapterReady = true
         session.clearBook()
         _state.value = _state.value.copy(
             bookId = "",
@@ -629,11 +650,8 @@ class PlayerController(private val context: Context) {
                 _state.value = _state.value.copy(loading = false, chapterCount = parsed.chapters.size)
                 // 书刚打开就先存一份会话，下次打开应用能直接还原
                 persistSession()
-                // 用户在解析完成前就点了播放：这时自动接着播
-                if (autoPlayAfterLoad) {
-                    autoPlayAfterLoad = false
-                    play()
-                }
+                // 「用户在解析完成前就点了播放」这件事由 applyChapter 兑现 ——
+                // 章节正文是在后台线程算的，现在还没算完，播了也是错的。
             }
         }
     }
@@ -643,9 +661,10 @@ class PlayerController(private val context: Context) {
 
     fun selectChapter(index: Int) {
         if (index < 0 || index >= chapters.size) return
+        clearResumePosition()
         stopSpeaking()
+        // 章节正文在后台线程算，算完 applyChapter 会自己接着播
         loadChapter(index)
-        if (_state.value.playing) pump()
     }
 
     fun play() {
@@ -683,6 +702,8 @@ class PlayerController(private val context: Context) {
     }
 
     fun pause() {
+        // 先记下播到哪儿，续播时从这儿接着来（不然整段要从头重读）
+        captureResumePosition()
         _state.value = _state.value.copy(playing = false)
         stopWatchdog()
         stopSpeaking()
@@ -721,6 +742,7 @@ class PlayerController(private val context: Context) {
         if (paragraphIndex < 0) return
         val target = utterances.indexOfFirst { it.paragraphIndex == paragraphIndex }
         if (target < 0) return
+        clearResumePosition()
         stopSpeaking()
         utteranceIndex = target
         charDone = utterances.take(target).sumOf { it.text.length }
@@ -1063,6 +1085,10 @@ class PlayerController(private val context: Context) {
         sb.appendLine("变速方式：${if (diag.playbackSpeed) "播放层" else "引擎"}")
         sb.appendLine("变调方式：${if (diag.playbackPitch) "播放层" else "引擎"}")
         sb.appendLine("已开启 SSML：${settings.useSsml}")
+        sb.appendLine("引擎 SSML 支持：${tts.ssmlSupport.label()}")
+        if (settings.useSsml && !tts.ssmlSupport.usable) {
+            sb.appendLine("→ 引擎不认 SSML 标签，实际已按纯文本朗读（开着会被念出「speak 小于」）")
+        }
         sb.appendLine()
         sb.appendLine("----- 中文音色清单 -----")
         val infos = voiceInfos().filter { it.isChinese }
@@ -1306,6 +1332,11 @@ class PlayerController(private val context: Context) {
     }
 
     fun setUseSsml(value: Boolean) {
+        if (value) {
+            // 打开之前先探一下这个引擎到底认不认 SSML。
+            // 不认的话应用会自己关掉（标签会被念成「speak 小于」）。
+            tts.probeSsmlSupport()
+        }
         settings.useSsml = value
         _state.value = _state.value.copy(useSsml = value)
     }
@@ -1332,6 +1363,12 @@ class PlayerController(private val context: Context) {
     /**
      * 载入一章。
      *
+     * 文本管线（归一化 + 数字中文化 + 多音字标注 + 断句）要跑一整章，
+     * 大章节可能要好几秒 —— **必须放到后台线程**。
+     *
+     * 以前这段是在主线程上做的，遇到「没有章节标记」的书（一整本就是一章），
+     * 界面会被卡住好几秒到几十秒，表现出来就是**按暂停没反应、切书切不过去**。
+     *
      * @param index 第几章
      * @param startChar 本章已读字数（> 0 时从章内断点接着读，0 表示从头读）
      */
@@ -1340,25 +1377,58 @@ class PlayerController(private val context: Context) {
         // 换章了，上一章的合成任务作废。
         //
         // 这里**必须连引擎队列一起清掉**：引擎的合成任务是排队执行的，
-        // 旧章的任务还压着的话，新章的第一句得排在它们后面才轮得到 ——
-        // 听起来就是「切章之后停半天」。让引擎 stop() 一下就能把队列清空。
+        // 旧章的任务还压着的话，新章的第一句得排在它们后面才轮得到 —— 听起来就是「切章之后停半天」。
         dropSynthJobs(stopEngine = true)
+        speaking = false
+        pendingSpeakId = null
         chapterLoadedAt = System.currentTimeMillis()
         lastProgressAt = chapterLoadedAt
-        // 按「原文章落」逐段准备，这样阅读模式的段落与朗读单元能一一对应
-        val rawParagraphs: List<String> = splitParagraphs(ch.content)
-        val body = mutableListOf<Utterance>()
-        for ((p, para) in rawParagraphs.withIndex()) {
-            for (u in TextPipeline.prepare(para, settings.textSettings())) {
-                body.add(u.copy(paragraphIndex = p))
+        // 这一章还没算好之前不能起播，否则会拿上一章的内容接着播
+        chapterReady = false
+        // 让界面显示「正在合成语音…」，别让用户以为卡住了
+        _state.value = _state.value.copy(preparing = true)
+        val token = ++chapterLoadToken
+        val textSettings = settings.textSettings()
+        worker.execute {
+            try {
+                val rawParagraphs: List<String> = splitParagraphs(ch.content)
+                val body = mutableListOf<Utterance>()
+                for ((p, para) in rawParagraphs.withIndex()) {
+                    for (u in TextPipeline.prepare(para, textSettings)) {
+                        body.add(u.copy(paragraphIndex = p))
+                    }
+                }
+                val titleText: String = TextPipeline.prepareText(ch.title, textSettings)
+                val list: List<Utterance> = if (titleText.isNotEmpty()) {
+                    listOf(Segmenter.makeTitleUtterance(titleText)) + body
+                } else {
+                    body
+                }
+                main.post { applyChapter(token, index, ch.title, rawParagraphs, list, startChar) }
+            } catch (t: Throwable) {
+                // 万一这一章处理不了，也要把状态放回去 ——
+                // 否则 chapterReady 永远是 false，整本书都起不来播。
+                PlaybackEventLog.log("章节", "第 ${index + 1} 章正文处理失败：${t.message}")
+                main.post { applyChapter(token, index, ch.title, emptyList(), emptyList(), 0) }
             }
         }
-        val titleText: String = TextPipeline.prepareText(ch.title, settings.textSettings())
-        val list: List<Utterance> = if (titleText.isNotEmpty()) {
-            listOf(Segmenter.makeTitleUtterance(titleText)) + body
-        } else {
-            body
-        }
+    }
+
+    /**
+     * 把后台算好的章节结果落到状态里（主线程）。
+     *
+     * @param token 章节加载令牌：期间用户又切章/切书了，这份结果就作废
+     */
+    private fun applyChapter(
+        token: Int,
+        index: Int,
+        title: String,
+        rawParagraphs: List<String>,
+        list: List<Utterance>,
+        startChar: Int
+    ) {
+        if (token != chapterLoadToken) return
+        clearResumePosition()
         paragraphs = rawParagraphs
         utterances = list
         charTotal = list.sumOf { it.text.length }
@@ -1370,9 +1440,10 @@ class PlayerController(private val context: Context) {
         }
         utteranceIndex = point.utteranceIndex
         charDone = point.charDone
+        chapterReady = true
         _state.value = _state.value.copy(
             chapterIndex = index,
-            chapterTitle = ch.title,
+            chapterTitle = title,
             utteranceIndex = point.utteranceIndex,
             utteranceCount = list.size,
             charDone = point.charDone,
@@ -1380,6 +1451,72 @@ class PlayerController(private val context: Context) {
             currentParagraph = point.paragraphIndex
         )
         persistSession()
+        // 章准备好了，接着往下播
+        if (autoPlayAfterLoad) {
+            autoPlayAfterLoad = false
+            play()
+        } else if (_state.value.playing) {
+            pump()
+        }
+    }
+
+    /**
+     * 当前这一章的正文是不是已经算好了。
+     *
+     * 文本管线在后台线程跑，在它跑完之前不能起播，
+     * 否则会拿上一章的内容接着播 —— 听起来就是「切了章还在读上一页」。
+     */
+    @Volatile
+    private var chapterReady = true
+
+    /** 章节加载令牌：每次载入 +1，用来作废过期的计算结果 */
+    private var chapterLoadToken = 0
+
+    /**
+     * 暂停时记下的播放位置（毫秒）。
+     *
+     * 以前暂停之后按播放，播放器会被 `reset()` 掉重新 prepare ——
+     * 整段音频从第一个字重播。一段两百多字的正文听起来就是
+     * 「明明读到最后一句了，按了播放却又从第一句开始读」。
+     *
+     * 现在把暂停时的位置记下来，续播时 seek 回去。
+     */
+    @Volatile
+    private var resumePositionMs = 0
+
+    /** 这个位置属于哪一条朗读单元（换了条就不能再 seek 回去） */
+    @Volatile
+    private var resumeUtteranceIndex = -1
+
+    /** 记下当前播到哪儿 */
+    private fun captureResumePosition() {
+        // 这一条已经播完了（或者压根没在播）—— 没有位置可记
+        if (!speaking) {
+            clearResumePosition()
+            return
+        }
+        val mp = mediaPlayer ?: return
+        // 不用 MediaPlayer.getState()：那个方法是 API 26 才有的，
+        // 而当前编译用的 android.jar 里没有它（精简过），写了编译不过。
+        // currentPosition / duration 在状态不对时会自己抛 IllegalStateException，
+        // 这里 catch 掉当作「没有位置」。
+        val pos = try {
+            val total = mp.duration
+            val p = mp.currentPosition
+            // 只认「确实在这条中间」的位置：开头和结尾都不算，
+            // 免得续播时 seek 到文件末尾，把下一句吞掉
+            if (total > 0 && p > 0 && p < total) p else 0
+        } catch (e: Throwable) {
+            0
+        }
+        resumePositionMs = pos
+        resumeUtteranceIndex = utteranceIndex
+    }
+
+    /** 清掉暂停位置（换条、换章、跳段之后旧位置就没意义了） */
+    private fun clearResumePosition() {
+        resumePositionMs = 0
+        resumeUtteranceIndex = -1
     }
 
     /** 章节正文按段落切开（与断句时看到的段落一致），供阅读模式展示 */
@@ -1401,18 +1538,25 @@ class PlayerController(private val context: Context) {
     private fun profile(): VoiceProfile {
         val s = _state.value
         val preset = VoicePresets.byId(s.presetId)
+        // 引擎不认 SSML 的话，标签会被当普通文字念出来 ——
+        // `<speak>` 念成「speak 小于」，`</speak>` 念成「speak 大于」。
+        // 所以这里**以引擎的实际能力为准**，而不是以用户的开关为准：
+        // 用户开着 SSML 但引擎不支持，就当没开，宁可少个功能也不让引擎念标签。
+        val ssmlOk = tts.ssmlSupport.usable
+        val wantSsml = s.useSsml && ssmlOk
+        val wantPhoneme = s.usePhoneme && ssmlOk
         return VoiceProfile(
             speed = s.speed,
             volume = s.volume,
             pitch = s.pitch,
-            useBreaks = s.useSsml,
+            useBreaks = wantSsml,
             titleRate = titleRate,
             dialoguePitch = 0.03f,
-            usePhoneme = s.usePhoneme,
-            useSsml = s.useSsml,
+            usePhoneme = wantPhoneme,
+            useSsml = wantSsml,
             // 向引擎请求对应性别的音色（只在开启 SSML 时生效）。
             // 认 <voice gender> 的引擎能直接给出真正的男声。
-            voiceGender = if (s.useSsml) {
+            voiceGender = if (wantSsml) {
                 when (preset.gender) {
                     VoiceGender.MALE -> "male"
                     VoiceGender.FEMALE -> "female"
@@ -1516,6 +1660,9 @@ class PlayerController(private val context: Context) {
     private fun pump() {
         val s = _state.value
         if (!s.playing) return
+        // 这一章的正文还在后台算 —— 等算完再起播，
+        // 否则会拿上一章的内容接着播（听起来就是「切了章还在读上一页」）。
+        if (!chapterReady) return
         if (speaking) return
         if (utteranceIndex >= utterances.size) {
             onChapterEnd()
@@ -1611,6 +1758,20 @@ class PlayerController(private val context: Context) {
                     _state.value = _state.value.copy(preparing = true)
                     main.post { pump() }
                     return@setOnPreparedListener
+                }
+                // 暂停后按播放：从暂停的地方接着来，而不是把整段从头重读。
+                // （seekTo 要在 prepare 完成之后、start 之前做）
+                val seekTo = ResumePoint.resumeOffsetMs(
+                    resumePositionMs,
+                    resumeUtteranceIndex,
+                    utteranceIndex
+                )
+                if (seekTo > 0) {
+                    try {
+                        it.seekTo(seekTo)
+                    } catch (e: Throwable) {
+                        // 忽略：seek 失败就从头播，也不至于卡住
+                    }
                 }
                 it.start()
                 // 真正开始出声了，重新给看门狗计时
@@ -1734,6 +1895,8 @@ class PlayerController(private val context: Context) {
         playbackRetryCount = 0
         lastProgressAt = System.currentTimeMillis()
         utteranceIndex += 1
+        // 已经换到下一条了，暂停位置作废
+        clearResumePosition()
         charDone += u?.text?.length ?: 0
         val nextParagraph = utterances.getOrNull(utteranceIndex)?.paragraphIndex ?: -1
         _state.value = _state.value.copy(
@@ -1918,6 +2081,7 @@ class PlayerController(private val context: Context) {
         currentSynthId = null
         lastProgressAt = System.currentTimeMillis()
         utteranceIndex += 1
+        clearResumePosition()
         if (utteranceIndex >= utterances.size) {
             onChapterEnd()
         } else {
@@ -1932,8 +2096,8 @@ class PlayerController(private val context: Context) {
         val next = _state.value.chapterIndex + 1
         if (next < chapters.size && settings.autoNextChapter) {
             PlaybackEventLog.log("章节", "本章读完，自动切到第 ${next + 1} 章")
+            // 章节正文在后台线程算，算完 applyChapter 会自己接着播
             loadChapter(next)
-            main.postDelayed({ pump() }, 200L)
         } else {
             _state.value = _state.value.copy(playing = false, preparing = false)
             saveProgress(true)
@@ -2043,7 +2207,20 @@ class PlayerController(private val context: Context) {
             stalledForMs = now - lastProgressAt,
             chapterJustStarted = (now - chapterLoadedAt) < PlaybackWatchdog.CHAPTER_GRACE_MS,
             justStoppedPlaying = justStopped,
-            directSpeaking = pendingSpeakId != null
+            directSpeaking = pendingSpeakId != null,
+            // 内置神经语音是真跑一次推理，天然比系统引擎慢得多 ——
+            // 阈值不区分的话，正常的推理会被当成卡死杀掉重来，
+            // 表现出来就是同一句话一遍一遍地重播。
+            synthStallMs = if (tts.synthesisIsSlow) {
+                PlaybackWatchdog.SYNTH_STALL_MS_SLOW
+            } else {
+                PlaybackWatchdog.SYNTH_STALL_MS
+            },
+            directSpeakStallMs = if (tts.synthesisIsSlow) {
+                PlaybackWatchdog.DIRECT_SPEAK_STALL_MS_SLOW
+            } else {
+                PlaybackWatchdog.DIRECT_SPEAK_STALL_MS
+            }
         )
         when (verdict.action) {
             PlaybackWatchdog.Action.NONE -> Unit
@@ -2329,7 +2506,7 @@ class PlayerController(private val context: Context) {
             val intent = Intent(appContext, PlaybackService::class.java)
             // **不做「已经启动过就跳过」的短路。**
             //
-            // 前台服务在暂停时���自己 stopSelf() 销毁掉（收起通知），
+            // 前台服务在暂停时会自己 stopSelf() 销毁掉（收起通知），
             // 而那个时刻控制器这边的标志位未必来得及复位 —— 短路会让前台服务
             // 再也起不来。于是息屏或切到后台后，系统回收进程，朗读就「莫名其妙」停了，
             // 而且锁屏上的播放控制也会整个消失。

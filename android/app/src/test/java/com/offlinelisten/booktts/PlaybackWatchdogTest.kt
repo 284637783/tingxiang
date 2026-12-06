@@ -22,7 +22,9 @@ class PlaybackWatchdogTest {
         stalledForMs: Long = 0L,
         chapterJustStarted: Boolean = false,
         justStoppedPlaying: Boolean = false,
-        directSpeaking: Boolean = false
+        directSpeaking: Boolean = false,
+        synthStallMs: Long = PlaybackWatchdog.SYNTH_STALL_MS,
+        directSpeakStallMs: Long = PlaybackWatchdog.DIRECT_SPEAK_STALL_MS
     ) = PlaybackWatchdog.judge(
         playing = playing,
         speaking = speaking,
@@ -31,7 +33,9 @@ class PlaybackWatchdogTest {
         stalledForMs = stalledForMs,
         chapterJustStarted = chapterJustStarted,
         justStoppedPlaying = justStoppedPlaying,
-        directSpeaking = directSpeaking
+        directSpeaking = directSpeaking,
+        synthStallMs = synthStallMs,
+        directSpeakStallMs = directSpeakStallMs
     )
 
     // ------------------------------------------------------------ 正常情况
@@ -206,11 +210,68 @@ class PlaybackWatchdogTest {
         assertEquals(PlaybackWatchdog.Action.RESTART_ALL, v.action)
     }
 
+    // ------------------------------------------------------------ 慢引擎（内置神经语音）
+
+    @Test
+    fun `慢引擎的合成超时不被判成卡死`() {
+        // 内置神经语音是真跑一次推理，一段话要二三十秒很正常。
+        // 用系统引擎的 15 秒阈值会把它当成卡死杀掉重来 ——
+        // 表现出来就是同一句话一遍一遍地重播。
+        val v = judge(
+            speaking = true,
+            synthPending = true,
+            playbackAlive = false,
+            stalledForMs = 40_000L,
+            synthStallMs = PlaybackWatchdog.SYNTH_STALL_MS_SLOW
+        )
+        assertEquals(PlaybackWatchdog.Action.NONE, v.action)
+    }
+
+    @Test
+    fun `慢引擎合成超过慢阈值仍然判定为卡死`() {
+        val v = judge(
+            speaking = true,
+            synthPending = true,
+            playbackAlive = false,
+            stalledForMs = PlaybackWatchdog.SYNTH_STALL_MS_SLOW,
+            synthStallMs = PlaybackWatchdog.SYNTH_STALL_MS_SLOW
+        )
+        assertEquals(PlaybackWatchdog.Action.RESUME_SYNTH, v.action)
+    }
+
+    @Test
+    fun `慢引擎的直接朗读超时不被判成卡死`() {
+        val v = judge(
+            speaking = true,
+            synthPending = false,
+            playbackAlive = false,
+            stalledForMs = 60_000L,
+            directSpeaking = true,
+            directSpeakStallMs = PlaybackWatchdog.DIRECT_SPEAK_STALL_MS_SLOW
+        )
+        assertEquals(PlaybackWatchdog.Action.NONE, v.action)
+    }
+
+    @Test
+    fun `系统引擎的合成卡死判定不受慢引擎阈值影响`() {
+        // 传了慢阈值但实际是快引擎时，仍然按 15 秒判
+        val v = judge(
+            speaking = true,
+            synthPending = true,
+            playbackAlive = false,
+            stalledForMs = PlaybackWatchdog.SYNTH_STALL_MS,
+            synthStallMs = PlaybackWatchdog.SYNTH_STALL_MS_SLOW
+        )
+        assertEquals(PlaybackWatchdog.Action.NONE, v.action)
+    }
+
     // ------------------------------------------------------------ 阈值本身
 
     @Test
     fun `阈值取值符合预期`() {
         assertEquals(15_000L, PlaybackWatchdog.SYNTH_STALL_MS)
+        assertEquals(120_000L, PlaybackWatchdog.SYNTH_STALL_MS_SLOW)
+        assertEquals(180_000L, PlaybackWatchdog.DIRECT_SPEAK_STALL_MS_SLOW)
         assertEquals(10_000L, PlaybackWatchdog.PLAYBACK_STALL_MS)
         assertEquals(8_000L, PlaybackWatchdog.IDLE_STALL_MS)
         assertEquals(5_000L, PlaybackWatchdog.CHAPTER_GRACE_MS)

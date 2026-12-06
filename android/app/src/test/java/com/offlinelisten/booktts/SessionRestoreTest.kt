@@ -241,4 +241,34 @@ class SessionRestoreTest {
         assertEquals(2, idx)
         assertTrue(done > 0)
     }
+
+    // ------------------------------------------------------------ 续播的播放位置
+
+    @Test
+    fun `暂停在同一条上时续播从暂停处继续`() {
+        // 之前暂停后按播放会把整段音频从头重播，
+        // 一段两百多字的正文听起来就是「读到最后一句却又从第一句开始读」
+        assertEquals(5_000, ResumePoint.resumeOffsetMs(5_000, 3, 3))
+    }
+
+    @Test
+    fun `换了朗读单元就不 seek 回去`() {
+        assertEquals(0, ResumePoint.resumeOffsetMs(5_000, 3, 4))
+    }
+
+    @Test
+    fun `没有记过位置时从头播`() {
+        assertEquals(0, ResumePoint.resumeOffsetMs(0, 3, 3))
+    }
+
+    @Test
+    fun `负的位置按从头处理`() {
+        assertEquals(0, ResumePoint.resumeOffsetMs(-1, 3, 3))
+    }
+
+    @Test
+    fun `没有所属单元时也不 seek`() {
+        // savedIndex 是 -1（没记过），当前是第 0 条 —— 对不上，从头播
+        assertEquals(0, ResumePoint.resumeOffsetMs(5_000, -1, 0))
+    }
 }

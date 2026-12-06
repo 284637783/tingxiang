@@ -282,6 +282,29 @@ class NeuralTts(private val context: Context) {
         }
     }
 
+    /**
+     * 停掉正在播的音频。
+     *
+     * 神经语音的「直接朗读」这条路用的是**自己的** MediaPlayer（[speakPlayer]），
+     * 不归系统 TTS 引擎管 —— `TtsEngine.stop()` 只停系统引擎，管不到它。
+     *
+     * 后果很直接：按了暂停，声音还在放；切了书，旧书的声音还在放。
+     * 这条路是「合成到文件失败时的兜底」，一旦走到就会暴露出来。
+     */
+    fun stopSpeaking() {
+        try {
+            speakPlayer?.stop()
+        } catch (e: Throwable) {
+            // 忽略
+        }
+        try {
+            speakPlayer?.release()
+        } catch (e: Throwable) {
+            // 忽略
+        }
+        speakPlayer = null
+    }
+
     /** 释放资源 */
     fun release() {
         try {

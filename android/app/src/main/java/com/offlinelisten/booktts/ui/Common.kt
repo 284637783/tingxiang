@@ -80,6 +80,44 @@ enum class HomeTab { SHELF, MUSIC }
 enum class AudioSource { MUSIC, BOOK }
 
 /**
+ * 「最后活跃的播放来源」该不该因为这次状态变化而改写。
+ *
+ * **只有用户真的在用才算**：`playing`（按了播放）或者 `loading`（刚点开一本书/一首歌）。
+ *
+ * 听书那边的 `preparing`（章节正文还在算 / 正在合成）**不能算**：
+ * 应用冷启动时会自动还原「上次读到哪一章」，那条路会把 `preparing` 置成 true，
+ * 但用户并没有在听书 —— 把它算进去的话，每次冷启动都会把
+ * 「上次听的是音乐」覆盖成「听书」，底部播放条就永远显示成听书的状态。
+ *
+ * 纯函数，不碰 Android 框架，可以直接写单元测试。
+ */
+object ActiveSourceRule {
+
+    /** 这一次的状态变化，算不算「这个来源动起来了」 */
+    fun claims(playing: Boolean, loading: Boolean): Boolean = playing || loading
+
+    /**
+     * 底部播放条该把谁放在前面。
+     *
+     * 判定顺序：
+     *  1. 正在播 / 正在加载的那个优先；
+     *  2. 两边都停着时，看「最后活跃的是谁」；
+     *
+     * 注意传进来的 `bookActive` **必须**是用 [claims] 算出来的
+     * （只看 playing / loading）。以前这里把 `preparing` 也算成
+     * 「听书在动」，于是冷启动还原断点时，底部条永远显示成听书 ——
+     * 就算「最后活跃来源」存的是音乐，也根本轮不到第 2 条兜底。
+     */
+    fun preferMusic(musicActive: Boolean, bookActive: Boolean, lastIsMusic: Boolean): Boolean =
+        when {
+            musicActive && bookActive -> lastIsMusic
+            musicActive -> true
+            bookActive -> false
+            else -> lastIsMusic
+        }
+}
+
+/**
  * 底部播放条需要的全部状态，打包成一个对象传下去。
  */
 data class PlaybackUiState(
@@ -533,15 +571,19 @@ fun HomePlaybackBar(
     val playerState = playback.playerState
     val musicState = playback.musicState
 
-    val musicActive = musicState.playing || musicState.loading
-    val bookActive = playerState.playing || playerState.preparing || playerState.loading
+    // 两边都停着时，看「最后活跃的是谁」；谁在播 / 正在加载，谁就优先。
+    //
+    // **听书的 preparing 不算「在动」**：冷启动时会自动还原上次读到哪一章，
+    // 那条路会把 preparing 置成 true，但用户并没有在听书。
+    // 把它算进去，底部条就永远显示成听书（v1.10.8 修了一半留下的坑）。
+    val musicActive = ActiveSourceRule.claims(musicState.playing, musicState.loading)
+    val bookActive = ActiveSourceRule.claims(playerState.playing, playerState.loading)
 
-    val preferMusic = when {
-        musicActive && bookActive -> playback.activeSource == AudioSource.MUSIC
-        musicActive -> true
-        bookActive -> false
-        else -> playback.activeSource == AudioSource.MUSIC
-    }
+    val preferMusic = ActiveSourceRule.preferMusic(
+        musicActive = musicActive,
+        bookActive = bookActive,
+        lastIsMusic = playback.activeSource == AudioSource.MUSIC
+    )
 
     val hasBook = playerState.bookId.isNotBlank()
     val hasMusic = musicState.hasTrack

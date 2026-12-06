@@ -55,6 +55,18 @@ private val DASH = Regex("——|—+")
 private val MULTI_SPACE = Regex("[ \\t]{2,}")
 
 /**
+ * 完整的 XML / HTML 标签。
+ *
+ * 尖括号单独换成空格是不够的 —— 标签**名字**会留下来被念出来。
+ * 典型场景：书里举 SSML 的例子，`<speak>` 被念成「speak」；
+ * `<voice gender="male">` 被念成「voice gender equals male」。
+ *
+ * 要求标签名以字母 / 斜杠 / 叹号开头，这样
+ * 「a < b」这种数学里的不等号不会被误伤（它后面跟的是空格）。
+ */
+private val XML_TAG = Regex("<[A-Za-z/!?][^>]{0,300}>")
+
+/**
  * SSML / 韵律构造器。
  */
 object SsmlBuilder {
@@ -120,6 +132,9 @@ object SsmlBuilder {
      */
     fun sanitize(text: String): String {
         var out: String = text
+        // 先把完整的标签整块去掉，再处理剩下的散落尖括号。
+        // 只换尖括号的话，标签名会留下来被念出来（<speak> → 「speak」）。
+        out = XML_TAG.replace(out, " ")
         out = out.replace("<", " ")
         out = out.replace(">", " ")
         out = out.replace("&", "和")

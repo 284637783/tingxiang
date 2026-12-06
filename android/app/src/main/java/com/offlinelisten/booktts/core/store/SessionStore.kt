@@ -126,10 +126,17 @@ class SessionStore(context: Context) {
      * 音乐和听书会互相暂停，两边都停着的时候，
      * 底部播放条要显示「最后动起来的那一个」—— 这个信息以前只存在内存里，
      * 应用一关就没了，重开后底部条只能靠猜。
+     *
+     * 写入用的是 **commit** 而不是 apply：apply 是异步落盘的，
+     * 进程被系统直接回收时那次写入可能还没落下去，
+     * 于是「上次听的是音乐」就丢了，重开又变回听书。
+     * 这条值很少改（只在播放来源真的切换时），同步写一次不心疼。
      */
     var lastSourceIsBook: Boolean
         get() = prefs.getBoolean(KEY_SOURCE_BOOK, false)
-        set(v) = prefs.edit().putBoolean(KEY_SOURCE_BOOK, v).apply()
+        set(v) {
+            prefs.edit().putBoolean(KEY_SOURCE_BOOK, v).commit()
+        }
 
     companion object {
         private const val KEY_BOOK = "book_session"

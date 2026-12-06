@@ -5,7 +5,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/platform-Android%20%7C%20HarmonyOS%20NEXT-brightgreen.svg" alt="Platform">
-    <img src="https://img.shields.io/badge/tests-224%20passed-success.svg" alt="224 tests passed">
+    <img src="https://img.shields.io/badge/tests-262%20passed-success.svg" alt="262 tests passed">
     <img src="https://img.shields.io/badge/network-lyrics%20only%20%28optional%29-orange.svg" alt="Network">
   </p>
 </div>
@@ -88,9 +88,9 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| [`tingxiang-v1.10.5.apk`](releases) | ≈ 99 MB | 已签名的正式版 APK，手机上直接点开安装（内置了离线神经语音模型，所以体积比之前大） |
-| `tingxiang-android-source-v1.10.5.zip` | ≈ 1.5 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
-| `tingxiang-harmonyos-source-v1.10.5.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开 |
+| [`tingxiang-v1.10.9.apk`](releases) | ≈ 99 MB | 已签名的正式版 APK，手机上直接点开安装（内置了离线神经语音模型，所以体积比之前大） |
+| `tingxiang-android-source-v1.10.9.zip` | ≈ 1.5 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
+| `tingxiang-harmonyos-source-v1.10.5.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开。**v1.10.6–v1.10.9 只改了安卓版**，这份源码没有变化，仍是 v1.10.5 那一份（见 v1.10.5 的 Release） |
 
 两个源码包就是本仓库对应目录的完整拷贝，**不依赖本仓库也能独立打开编译**。
 
@@ -105,7 +105,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 
 ### Android / APK 版（推荐给 HarmonyOS 4.x）
 
-1. 到本仓库的 **[Releases](releases)** 页面下载 `tingxiang-v1.10.5.apk`；
+1. 到本仓库的 **[Releases](releases)** 页面下载 `tingxiang-v1.10.9.apk`；
 2. 把 APK 传到手机（微信文件传输助手 / 数据线 / U 盘都行）；
 3. 在「文件管理」里点这个 APK；
 4. 首次安装会提示「未知来源应用」，按提示允许**文件管理**（或你使用的浏览器）安装；
@@ -114,7 +114,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 用 adb 的话（需要先装 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)）：
 
 ```powershell
-.\adb.exe install -r "tingxiang-v1.10.5.apk"
+.\adb.exe install -r "tingxiang-v1.10.9.apk"
 ```
 
 **直接覆盖安装即可升级**，签名密钥没有变，手机上已有的数据和设置都会保留。
@@ -273,7 +273,7 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 │   │   ├── core/store/       书架 / 设置 / 会话持久化
 │   │   ├── service/          前台服务 + MediaSession
 │   │   └── ui/               Compose 界面
-│   └── app/src/test/         224 项单元测试
+│   └── app/src/test/         262 项单元测试
 ├── tools/                    图标源图与生成脚本
 └── docs/                     交付记录与图片
 ```
@@ -286,25 +286,28 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 .\gradlew.bat :app:testDebugUnitTest
 ```
 
-**224 项全部通过**，覆盖：
+**262 项全部通过**，覆盖：
 
 | 测试类 | 数量 | 覆盖内容 |
 |---|---|---|
-| `TextPipelineTest` | 41 | 断句、多音字、数字读法、归一化 |
+| `TextPipelineTest` | 46 | 断句、多音字、数字读法、归一化、标签清理、跳过代码块 |
 | `ReaderAndPresetTest` | 25 | 段落定位、播音风格、音色匹配 |
-| `SessionRestoreTest` | 19 | 播放状态快照编解码、章内断点定位、退出时是否在朗读 |
+| `SessionRestoreTest` | 24 | 播放状态快照编解码、章内断点定位、续播位置、退出时是否在朗读 |
+| `PlaybackWatchdogTest` | 20 | 卡死判定（合成 / 播放 / 调度三条路），慢引擎阈值 |
 | `BookProgressTest` | 18 | 已读百分比与章节字数偏移 |
 | `LyricsTest` | 18 | LRC 解析、候选打分与匹配 |
 | `NeuralSpeakersTest` | 16 | 神经语音说话人选择与性别 |
 | `PlaybackRulesTest` | 16 | 播完怎么办、上一首 / 下一首切到哪（单曲循环规则） |
-| `PlaybackWatchdogTest` | 16 | 卡死判定（合成 / 播放 / 调度三条路） |
 | `ParserTest` | 14 | 六种格式解析、编码嗅探 |
 | `MusicLibraryTest` | 10 | 分组、排序、搜索、去重合并 |
+| `SsmlProbeTest` | 8 | 引擎 SSML 支持探测的判定 |
 | `TrackCodecTest` | 8 | 曲库持久化编解码 |
 | `ShelfOrderingTest` | 7 | 书架排序（在读的书置顶，其余不动） |
 | `WavCacheTest` | 6 | 合成缓存与完整性校验 |
-| `PlaybackEventLogTest` | 5 | 播放事件日志的环形缓冲与落盘 |
+| `WavProbeTest` | 6 | WAV 时长读取（探测用） |
+| `ActiveSourceRuleTest` | 10 | 「最后活跃的播放来源」的判定、底部播放条该显示谁（冷启动不能误判成听书） |
 | `WavWriterTest` | 5 | WAV 写入与限幅 |
+| `PlaybackEventLogTest` | 5 | 播放事件日志的环形缓冲与落盘 |
 
 ---
 
@@ -330,10 +333,14 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 
 完整的功能演进与修复过程，见 **[docs/交付与版本记录.md](docs/交付与版本记录.md)**。
 
-当前版本 **v1.10.5**（versionCode 33），主要变化：
+当前版本 **v1.10.9**（versionCode 37），主要变化：
 
 | 版本 | 一句话 |
 |---|---|
+| v1.10.9 | 修「上次听的是音乐，重新打开却还是听书的状态」：v1.10.8 只修了「存」的那一半，底部播放条自己的判定仍把 `preparing` 算成「听书在动」，冷启动还原断点时照样把播放条抢成听书；音乐播放也开始写播放日志，排查不再靠猜 |
+| v1.10.8 | 修「上次听的是音乐，重新打开却变成听书的状态」：冷启动还原听书断点时被误判成「用户在听书」，把存的来源覆盖掉了 |
+| v1.10.7 | 修「老是听到 speak 小于 / speak 大于」：应用自己加的 SSML 标签被引擎当文字念出来了，现在自动探测引擎认不认，不认就一个标签都不发；修「暂停后按播放又从第一句开始读」：续播从暂停的位置接着来 |
+| v1.10.6 | 修「打开新书后暂停不了、切不了书、同一句反复重播」：神经语音的播放器能被停掉、看门狗不再把慢合成误判成卡死、整章解析挪出主线程；代码块默认不再朗读，XML 标签整块去掉 |
 | v1.10.5 | 音色选择界面重做：设置页只留「现在是谁在读 + 试听 + 更换」，换音色收进对话框；诊断与日志挪到末尾并默认折叠 |
 | v1.10.0 | 听书不再莫名暂停（加了看门狗自愈）；书架把在读的书置顶并显示已读百分比；内置神经语音，男播音员终于是真男声 |
 | v1.9.1 | 单曲循环修好：播完会接着放，上一首 / 下一首能真正切歌 |

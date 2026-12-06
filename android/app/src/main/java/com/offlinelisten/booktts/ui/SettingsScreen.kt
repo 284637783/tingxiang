@@ -147,7 +147,8 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                 ) { settings.expandNumbers = it }
                 SwitchRow(
                     "多音字纠偏",
-                    "重庆 / 银行 / 银行行长 等按上下文发音。依赖引擎支持 <phoneme>，效果因引擎而异",
+                    "重庆 / 银行 / 银行行长 等按上下文发音。" +
+                        "需要引擎支持 <phoneme> 标签（当前引擎：${state.ssmlSupport.label()}）",
                     settings.usePhoneme
                 ) {
                     settings.usePhoneme = it
@@ -155,9 +156,9 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                 }
                 SwitchRow(
                     "使用 SSML 标签",
-                    "让引擎处理 <prosody> 语速与 <break> 停顿。" +
-                        "开启后还会用 <voice gender> 向引擎请求对应性别的音色 —— " +
-                        "认这个标签的引擎能直接给出真正的男声。仅部分引擎支持",
+                    "开启后引擎会处理 <break> 停顿，并用 <voice gender> 请求对应性别的音色。" +
+                        "应用会自动检测引擎认不认这些标签 —— 不认就自动按纯文本朗读，" +
+                        "免得听到「speak 小于」「speak 大于」（当前引擎：${state.ssmlSupport.label()}）",
                     settings.useSsml
                 ) {
                     settings.useSsml = it
@@ -168,6 +169,13 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                     "避免把编者按、脚注一起念出来",
                     settings.skipAnnotations
                 ) { settings.skipAnnotations = it }
+                SwitchRow(
+                    "跳过代码块",
+                    "技术书听书必备：代码围栏（```）和缩进代码都不念。" +
+                        "不然 if (speak < 100) 这种会被一个字一个字念出来，" +
+                        "< 还会被念成「小于」。小说不受影响。",
+                    settings.skipCodeBlocks
+                ) { settings.skipCodeBlocks = it }
                 SwitchRow(
                     "跳过括号补充说明",
                     "朗读时略去（……）这类补充内容",

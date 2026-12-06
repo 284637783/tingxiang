@@ -67,6 +67,8 @@ object PlaybackWatchdog {
      * @param stalledForMs 距离「上一次有实质进展」过了多久
      * @param chapterJustStarted 是否刚刚换过章（换章后要给引擎一点时间）
      * @param justStoppedPlaying 播放器是不是**刚刚**从「在播」变成「不在播」
+     * @param synthStallMs 合成多久没回音才算卡死（引擎慢时要放宽）
+     * @param directSpeakStallMs 直接朗读多久没结束才算卡死
      */
     fun judge(
         playing: Boolean,
@@ -76,7 +78,9 @@ object PlaybackWatchdog {
         stalledForMs: Long,
         chapterJustStarted: Boolean = false,
         justStoppedPlaying: Boolean = false,
-        directSpeaking: Boolean = false
+        directSpeaking: Boolean = false,
+        synthStallMs: Long = SYNTH_STALL_MS,
+        directSpeakStallMs: Long = DIRECT_SPEAK_STALL_MS
     ): Verdict {
         // 没在朗读就没什么可看的
         if (!playing) return Verdict(Action.NONE, "未在朗读")
@@ -99,7 +103,7 @@ object PlaybackWatchdog {
         // 所以「播放器没在播」是正常的，不能当成卡死。
         // 只有长时间完全没有回音才判定为异常 —— 一句长话读起来也可能要半分钟。
         if (speaking && directSpeaking) {
-            if (stalledForMs >= DIRECT_SPEAK_STALL_MS) {
+            if (stalledForMs >= directSpeakStallMs) {
                 return Verdict(Action.RESTART_ALL, "直接朗读已持续 ${stalledForMs}ms 没有结束")
             }
             return Verdict(Action.NONE, "引擎正在朗读")
@@ -107,7 +111,7 @@ object PlaybackWatchdog {
 
         // 正在合成，但合成一直没回音 —— 这是最典型的卡死：
         // 引擎收了任务却既不报错也不完成（很多 ROM 引擎在长时间运行后就会这样）。
-        if (speaking && synthPending && !playbackAlive && stalledForMs >= SYNTH_STALL_MS) {
+        if (speaking && synthPending && !playbackAlive && stalledForMs >= synthStallMs) {
             return Verdict(Action.RESUME_SYNTH, "合成任务 ${stalledForMs}ms 没有回音")
         }
 
@@ -136,12 +140,29 @@ object PlaybackWatchdog {
     const val DIRECT_SPEAK_STALL_MS = 45_000L
 
     /**
+     * 直接朗读多久没结束才算卡死（**慢引擎**用）。
+     *
+     * 内置神经语音的直接朗读是真跑一次推理再放音频，一段长话可能要一两分钟 ——
+     * 用 45 秒的阈值会把它误判成卡死，然后一遍遍重来。
+     */
+    const val DIRECT_SPEAK_STALL_MS_SLOW = 180_000L
+
+    /**
      * 合成任务多久没回音就算卡死。
      *
      * 取 15 秒：一句话的合成在正常手机上要 0.3~3 秒，
      * 引擎忙或者设备慢的时候可能到 5~8 秒。15 秒还没回音，基本可以断定卡住了。
      */
     const val SYNTH_STALL_MS = 15_000L
+
+    /**
+     * 合成任务多久没回音才算卡死（**慢引擎**用）。
+     *
+     * 内置神经语音不是「排队合成」，而是真跑一次推理：一段几百字的正文
+     * 在手机上可能要二三十秒。这里给 2 分钟 —— 宁可多等一会儿，
+     * 也不能把正常的推理当成卡死杀掉重来（那会让同一句话反复重播）。
+     */
+    const val SYNTH_STALL_MS_SLOW = 120_000L
 
     /**
      * 播放多久没推进就算卡死。

@@ -46,4 +46,22 @@ object ResumePoint {
         // 本章已经读完
         return Point(utterances.size, acc, -1)
     }
+
+    /**
+     * 续播时要 seek 到哪里（毫秒）。
+     *
+     * 暂停之后按播放，播放器会被 reset 掉重新 prepare —— 整段音频从第一个字重播。
+     * 一段两百多字的正文听起来就是「明明读到最后一句了，按了播放却又从第一句开始读」。
+     *
+     * 所以暂停时把播放位置记下来，续播时 seek 回去。
+     * 只有当「记位置时的那一条」和「现在要播的这一条」是同一条时才 seek，
+     * 否则旧位置没有意义，从头播。
+     *
+     * @param savedPositionMs 暂停时记下的位置（毫秒）
+     * @param savedIndex 记位置时所在的朗读单元序号
+     * @param currentIndex 现在要播的朗读单元序号
+     * @return 要 seek 到的位置（毫秒）；0 表示从头播
+     */
+    fun resumeOffsetMs(savedPositionMs: Int, savedIndex: Int, currentIndex: Int): Int =
+        if (savedIndex == currentIndex && savedPositionMs > 0) savedPositionMs else 0
 }

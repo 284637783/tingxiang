@@ -163,6 +163,10 @@ class MusicController(private val context: Context) {
             queueLabel = snap.queueLabel,
             lyrics = lyricStore.load(snap.items[idx].id) ?: Lyrics.EMPTY
         )
+        com.offlinelisten.booktts.core.player.PlaybackEventLog.log(
+            "音乐",
+            "还原上次的播放队列：《${snap.items[idx].title}》（不自动播放）"
+        )
     }
 
     /**
@@ -226,6 +230,12 @@ class MusicController(private val context: Context) {
         wantPlaying = true
         if (!ensureFocus()) return
         startPlayer()
+        // 音乐以前**完全不写播放日志**，排查「上次听的到底是音乐还是听书」
+        // 时只能靠听书那边被音乐打断时留下的「暂停」反推，太费劲。
+        com.offlinelisten.booktts.core.player.PlaybackEventLog.log(
+            "音乐",
+            "开始播放《${st.current?.title ?: "未知曲目"}》"
+        )
     }
 
     /** 播放器本体是不是真的在放 */
@@ -246,6 +256,10 @@ class MusicController(private val context: Context) {
         abandonAudioFocus()
         focusGranted = false
         persistQueue()
+        com.offlinelisten.booktts.core.player.PlaybackEventLog.log(
+            "音乐",
+            "暂停《${_state.value.current?.title ?: "未知曲目"}》"
+        )
     }
 
     fun toggle() {

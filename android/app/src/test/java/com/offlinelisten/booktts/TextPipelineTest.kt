@@ -346,4 +346,64 @@ class TextPipelineTest {
         val out = TextPipeline.prepareText("3.14 是一个常数", settings)
         assertTrue("小数点不应残留，实际: $out", !out.contains("3.14"))
     }
+
+    // ------------------------------------------------------------ 技术书的标签与代码
+
+    @Test
+    fun `完整标签整块去掉不会把标签名念出来`() {
+        // 书里举 SSML 例子时，<speak> 被念成「speak」—— 真实踩过的坑。
+        // 只把尖括号换成空格是不够的，标签名会留下来被念出来。
+        val u = Utterance("<speak>你好</speak>", UtteranceKind.BODY, 100)
+        val text = SsmlBuilder.build(u, VoiceProfile())
+        assertFalse("不应残留标签名，实际: $text", text.contains("speak"))
+        assertTrue("正文要保留，实际: $text", text.contains("你好"))
+    }
+
+    @Test
+    fun `带属性的标签也整块去掉`() {
+        val u = Utterance("<voice gender=\"male\">你好</voice>", UtteranceKind.BODY, 100)
+        val text = SsmlBuilder.build(u, VoiceProfile())
+        assertFalse("不应残留 gender，实际: $text", text.contains("gender"))
+        assertFalse("不应残留 voice，实际: $text", text.contains("voice"))
+        assertTrue("正文要保留，实际: $text", text.contains("你好"))
+    }
+
+    @Test
+    fun `数学里的不等号不会被当成标签吃掉`() {
+        // 尖括号后面跟的是空格，不是标签名 —— 不能把它当成标签整块删掉，
+        // 不然「当 a < b 时成立」会变成「当 a 时成立」，意思都变了。
+        val u = Utterance("当 a < b 时成立", UtteranceKind.BODY, 100)
+        val text = SsmlBuilder.build(u, VoiceProfile())
+        assertTrue("a 与 b 之间的内容不该被吃掉，实际: $text", text.contains("b 时成立"))
+        assertTrue("正文要保留，实际: $text", text.contains("当 a"))
+    }
+
+    @Test
+    fun `代码块可以按开关跳过`() {
+        val code = "正文开始。\n```kotlin\nif (speak < 100) { return }\n```\n正文结束。"
+        val skipped = com.offlinelisten.booktts.core.text.Normalizer.normalizeText(
+            code,
+            settings.copy(skipCodeBlocks = true)
+        )
+        assertFalse("代码块不该留下，实际: $skipped", skipped.contains("speak"))
+        assertTrue("正文要保留，实际: $skipped", skipped.contains("正文开始"))
+        assertTrue("正文要保留，实际: $skipped", skipped.contains("正文结束"))
+
+        val kept = com.offlinelisten.booktts.core.text.Normalizer.normalizeText(
+            code,
+            settings.copy(skipCodeBlocks = false)
+        )
+        assertTrue("关掉开关时代码要保留，实际: $kept", kept.contains("speak"))
+    }
+
+    @Test
+    fun `缩进代码也能被跳过`() {
+        val code = "正文开始。\n    if (speak < 100) { return }\n正文结束。"
+        val skipped = com.offlinelisten.booktts.core.text.Normalizer.normalizeText(
+            code,
+            settings.copy(skipCodeBlocks = true)
+        )
+        assertFalse("缩进代码不该留下，实际: $skipped", skipped.contains("speak"))
+        assertTrue("正文要保留，实际: $skipped", skipped.contains("正文开始"))
+    }
 }

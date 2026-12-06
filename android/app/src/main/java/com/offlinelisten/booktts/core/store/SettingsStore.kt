@@ -57,6 +57,19 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_SKIP_BRACKETS, false)
         set(v) = prefs.edit().putBoolean(KEY_SKIP_BRACKETS, v).apply()
 
+    /**
+     * 跳过代码块。
+     *
+     * 代码念出来是纯噪音：「if (speak < 100)」「for (i = 0; i < n; i++)」这类内容
+     * 一个字都听不出意思，`<` `>` 还会被念成「小于」「大于」。
+     * 技术书听书时基本都要跳过；小说则完全没有影响（书里没有代码块）。
+     *
+     * 识别两种写法：``` 围起来的代码块，以及用四个以上空格 / 两个以上制表符缩进的行。
+     */
+    var skipCodeBlocks: Boolean
+        get() = prefs.getBoolean(KEY_SKIP_CODE, true)
+        set(v) = prefs.edit().putBoolean(KEY_SKIP_CODE, v).apply()
+
     var paragraphPauseMs: Int
         get() = prefs.getInt(KEY_PARAGRAPH_PAUSE, 300)
         set(v) = prefs.edit().putInt(KEY_PARAGRAPH_PAUSE, v.coerceIn(0, 3000)).apply()
@@ -224,7 +237,7 @@ class SettingsStore(context: Context) {
     /** 生成用于朗读管线的文本设置 */
     fun textSettings(): TextSettings = TextSettings(
         skipBrackets = skipBrackets,
-        skipCodeBlocks = false,
+        skipCodeBlocks = skipCodeBlocks,
         skipAnnotations = skipAnnotations,
         expandNumbers = expandNumbers,
         correctPolyphone = correctPolyphone,
@@ -242,6 +255,7 @@ class SettingsStore(context: Context) {
         private const val KEY_POLYPHONE = "correct_polyphone"
         private const val KEY_SKIP_ANNOT = "skip_annotations"
         private const val KEY_SKIP_BRACKETS = "skip_brackets"
+        private const val KEY_SKIP_CODE = "skip_code_blocks"
         private const val KEY_PARAGRAPH_PAUSE = "paragraph_pause"
         private const val KEY_PAUSE_SCALE = "pause_scale"
         private const val KEY_AUTO_NEXT = "auto_next"

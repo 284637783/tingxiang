@@ -22,6 +22,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.offlinelisten.booktts.core.music.AudioScanner
 import com.offlinelisten.booktts.core.store.Book
 import com.offlinelisten.booktts.core.store.SessionStore
+import com.offlinelisten.booktts.ui.ActiveSourceRule
 import com.offlinelisten.booktts.ui.AudioSource
 import com.offlinelisten.booktts.ui.BookshelfScreen
 import com.offlinelisten.booktts.ui.HomeTab
@@ -148,6 +149,10 @@ private fun AppRoot(
     //
     // 这个标记以前只存在内存里，应用一关就没了 —— 重开后底部条只能靠猜，
     // 用户上次听的是听书，出来的却是音乐的空条。现在把它存下来。
+    //
+    // **判定只用 playing / loading，不用 preparing**：
+    // 冷启动时听书会自动还原上次读到哪里，那条路会把 preparing 置成 true。
+    // 把它算进去的话，每次冷启动都会把「上次听的是音乐」覆盖成「听书」。
     val context = LocalContext.current
     val session = remember { SessionStore(context) }
     var activeSource by remember {
@@ -159,10 +164,12 @@ private fun AppRoot(
         session.lastSourceIsBook = (activeSource == AudioSource.BOOK)
     }
     LaunchedEffect(musicState.playing, musicState.loading) {
-        if (musicState.playing || musicState.loading) activeSource = AudioSource.MUSIC
+        if (ActiveSourceRule.claims(musicState.playing, musicState.loading)) {
+            activeSource = AudioSource.MUSIC
+        }
     }
-    LaunchedEffect(playerState.playing, playerState.preparing, playerState.loading) {
-        if (playerState.playing || playerState.preparing || playerState.loading) {
+    LaunchedEffect(playerState.playing, playerState.loading) {
+        if (ActiveSourceRule.claims(playerState.playing, playerState.loading)) {
             activeSource = AudioSource.BOOK
         }
     }
