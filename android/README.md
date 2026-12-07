@@ -15,9 +15,9 @@
 
 ## 一、直接安装（推荐）
 
-1. 把 `tingxiang-v1.10.9.apk` 传到手机（微信文件传输助手 / 数据线 / U 盘都行）。
+1. 把 `tingxiang-v1.10.10.apk` 传到手机（微信文件传输助手 / 数据线 / U 盘都行）。
    > GitHub Release 里的资产名必须是纯 ASCII —— GitHub 会自动剥掉中文，
-   > 所以 APK 在 Releases 上叫 `tingxiang-v1.10.9.apk`（应用在桌面上仍然叫「听享」）。
+   > 所以 APK 在 Releases 上叫 `tingxiang-v1.10.10.apk`（应用在桌面上仍然叫「听享」）。
 2. 在手机的「文件管理」里点这个 APK。
 3. 首次安装会提示「未知来源应用」，按提示允许**文件管理**（或你使用的浏览器）安装应用即可。
 4. 如果 HarmonyOS 提示「纯净模式」或「应用风险」，按提示选择「继续安装」。
@@ -47,7 +47,7 @@
 ```powershell
 # 在 platform-tools 目录下
 .\adb.exe devices
-.\adb.exe install -r "tingxiang-v1.10.9.apk"
+.\adb.exe install -r "tingxiang-v1.10.10.apk"
 ```
 
 ---
@@ -272,6 +272,25 @@ v1.2.0 的处理：
 支持的 LRC 变体：`[mm:ss]` / `[mm:ss.xx]` / `[mm:ss.xxx]`、一行多个时间戳、
 `[ti:] [ar:] [al:] [by:] [offset:]` 元信息、增强 LRC 的逐字时间戳 `<00:12.34>`（会被丢掉）。
 没有时间戳的纯文本也能显示，只是不会滚动高亮。
+
+### v1.10.10 更新了什么
+
+这一版加了一个小功能：**曲库搜索的「最近搜索」**。
+
+曲库里的歌一多，想再听同一首就得先搜索，而搜索是边打字边筛的 ——
+每次都得把歌名重新打一遍。现在搜过的词会留下来：
+
+- 打开搜索框、里面还是空的时候，下面会列出**最近搜索**，点一下就填进搜索框直接筛；
+- 最多留 **10 条**，新的排最前；搜过的词再搜一次不会留两条（挪到最前）；
+- 点词条右边的 **×** 删掉那一条，右上角「**清空**」全删；
+- **跨重启还在**（存在本机，不用联网）。
+
+什么时候算「搜过一次」：**点了搜索结果**（歌、专辑、艺术家）或者按了键盘上的搜索键。
+打了一半又放弃的词不会留下来，免得历史里全是半截的词。
+
+规则部分抽成了纯函数 `SearchHistory`（去重、排序、上限、存读），配了 13 项单元测试。
+
+单元测试：262 → 275 项。
 
 ### v1.10.9 更新了什么
 
@@ -1349,7 +1368,7 @@ android/
 │     │     ├─ VoicePicker.kt      音色与引擎选择（对话框）★
 │     │     └─ MainViewModel.kt    界面与控制器之间的桥
 │     └─ res/                    图标（耳机+书+音符）、主题、字符串
-│  └─ src/test/                262 项单元测试
+│  └─ src/test/                275 项单元测试
 └─ ../android-toolchain/          便携工具链（JDK 17 + SDK 34 + Gradle 8.7）
 ```
 
@@ -1379,9 +1398,9 @@ powershell -ExecutionPolicy Bypass -File .\build-apk.ps1 -Task assembleDebug
 | 项目 | 结果 |
 |---|---|
 | `assembleRelease` | **BUILD SUCCESSFUL**，产物 `app/build/outputs/apk/release/app-release.apk` |
-| 版本 | v1.10.9（versionCode 37） |
+| 版本 | v1.10.10（versionCode 38） |
 | APK 大小 | 99.13 MB（release）／105.49 MB（debug）—— 含内置神经语音的原生库与声学模型 |
-| SHA-256 | `5B6DA87E99C82DC4E4A049CA1CAD47A42A4C5DFBBA1639D6085E0EB9B368D552` |
+| SHA-256 | `9E36C01015AB8921862298CD6DD1A6B61BF122C27353A9D7F65D697007B8095F` |
 | 签名 | APK Signature Scheme **v2**，证书 `CN=OfflineListen, O=OfflineListen, C=CN`，RSA 2048，SHA-256 `2ce0c623…9218` |
 | package | `com.offlinelisten.booktts` |
 | minSdk / targetSdk | 26 / 34 |
@@ -1419,10 +1438,10 @@ uses-permission: android.permission.READ_EXTERNAL_STORAGE   (maxSdkVersion=32)
 APK 内还打包了 PdfBox-Android 的 114 个字体/CMap 资源（`assets/com/tom_roush/fontbox/...`），
 中文 PDF 的 ToUnicode 映射在离线状态下同样可用。
 
-### 单元测试：262 项全部通过
+### 单元测试：275 项全部通过
 
 ```
-gradle :app:testDebugUnitTest     →  BUILD SUCCESSFUL, 262 tests, 0 failed
+gradle :app:testDebugUnitTest     →  BUILD SUCCESSFUL, 275 tests, 0 failed
 ```
 
 - `TextPipelineTest`（46 项）：数字读法（`2024年→二零二四年`、`10:30→十点三十分`、

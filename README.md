@@ -5,7 +5,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/platform-Android%20%7C%20HarmonyOS%20NEXT-brightgreen.svg" alt="Platform">
-    <img src="https://img.shields.io/badge/tests-262%20passed-success.svg" alt="262 tests passed">
+    <img src="https://img.shields.io/badge/tests-275%20passed-success.svg" alt="275 tests passed">
     <img src="https://img.shields.io/badge/network-lyrics%20only%20%28optional%29-orange.svg" alt="Network">
   </p>
 </div>
@@ -273,7 +273,7 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 │   │   ├── core/store/       书架 / 设置 / 会话持久化
 │   │   ├── service/          前台服务 + MediaSession
 │   │   └── ui/               Compose 界面
-│   └── app/src/test/         262 项单元测试
+│   └── app/src/test/         275 项单元测试
 ├── tools/                    图标源图与生成脚本
 └── docs/                     交付记录与图片
 ```
@@ -286,7 +286,7 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 .\gradlew.bat :app:testDebugUnitTest
 ```
 
-**262 项全部通过**，覆盖：
+**275 项全部通过**，覆盖：
 
 | 测试类 | 数量 | 覆盖内容 |
 |---|---|---|
@@ -305,6 +305,7 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 | `ShelfOrderingTest` | 7 | 书架排序（在读的书置顶，其余不动） |
 | `WavCacheTest` | 6 | 合成缓存与完整性校验 |
 | `WavProbeTest` | 6 | WAV 时长读取（探测用） |
+| `SearchHistoryTest` | 13 | 曲库「最近搜索」记录的规则（去重、排序、上限、存读） |
 | `ActiveSourceRuleTest` | 10 | 「最后活跃的播放来源」的判定、底部播放条该显示谁（冷启动不能误判成听书） |
 | `WavWriterTest` | 5 | WAV 写入与限幅 |
 | `PlaybackEventLogTest` | 5 | 播放事件日志的环形缓冲与落盘 |
@@ -333,10 +334,11 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 
 完整的功能演进与修复过程，见 **[docs/交付与版本记录.md](docs/交付与版本记录.md)**。
 
-当前版本 **v1.10.9**（versionCode 37），主要变化：
+当前版本 **v1.10.10**（versionCode 38），主要变化：
 
 | 版本 | 一句话 |
 |---|---|
+| v1.10.10 | 曲库搜索加「最近搜索」：搜过的词留在搜索框下面，点一下就能再搜一次，不用每次重打；最多留 10 条，跨重启还在 |
 | v1.10.9 | 修「上次听的是音乐，重新打开却还是听书的状态」：v1.10.8 只修了「存」的那一半，底部播放条自己的判定仍把 `preparing` 算成「听书在动」，冷启动还原断点时照样把播放条抢成听书；音乐播放也开始写播放日志，排查不再靠猜 |
 | v1.10.8 | 修「上次听的是音乐，重新打开却变成听书的状态」：冷启动还原听书断点时被误判成「用户在听书」，把存的来源覆盖掉了 |
 | v1.10.7 | 修「老是听到 speak 小于 / speak 大于」：应用自己加的 SSML 标签被引擎当文字念出来了，现在自动探测引擎认不认，不认就一个标签都不发；修「暂停后按播放又从第一句开始读」：续播从暂停的位置接着来 |

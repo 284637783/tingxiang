@@ -11,6 +11,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,6 +27,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Album
@@ -48,6 +52,7 @@ import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -81,6 +86,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -121,6 +127,10 @@ fun MusicScreen(
     val state by vm.musicState.collectAsState()
     var playlistTarget by remember { mutableStateOf<AudioItem?>(null) }
     var showAdd by remember { mutableStateOf(false) }
+
+    // 搜索是边打字边筛的，所以「这次搜索算不算数」要看用户有没有真的点结果：
+    // 点了才记进历史，打了一半又放弃的词不留下来。
+    val noteSearch = { if (vm.searching && vm.query.isNotBlank()) vm.rememberSearch(vm.query) }
 
     Scaffold(
         topBar = {
@@ -213,8 +223,21 @@ fun MusicScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     placeholder = { Text("搜索歌曲 / 专辑 / 艺术家") },
                     singleLine = true,
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) }
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    // 键盘上的「搜索」键也算一次明确的搜索，记进历史
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { vm.rememberSearch(vm.query) })
                 )
+
+                // 搜索框还空着的时候，把最近搜过的词摆出来 —— 点一下就能再搜一次，不用重打
+                if (vm.query.isBlank() && vm.searchHistory.isNotEmpty()) {
+                    SearchHistoryPanel(
+                        items = vm.searchHistory,
+                        onPick = { vm.applySearchHistory(it) },
+                        onRemove = { vm.removeSearchHistory(it) },
+                        onClear = { vm.clearSearchHistory() }
+                    )
+                }
             }
 
             if (vm.notice.isNotBlank()) {
@@ -268,7 +291,10 @@ fun MusicScreen(
                         } else {
                             SongList(
                                 items = list,
-                                onPlay = { index, _ -> vm.play(list, index, "全部歌曲") },
+                                onPlay = { index, _ ->
+                                    noteSearch()
+                                    vm.play(list, index, "全部歌曲")
+                                },
                                 onMenu = { _, item, action -> handleSongMenu(vm, item, action) { playlistTarget = it } }
                             )
                         }
@@ -278,7 +304,10 @@ fun MusicScreen(
                         contentPadding = PaddingValues(bottom = 16.dp)
                     ) {
                         items(vm.filteredAlbums) { album ->
-                            AlbumRow(album) { vm.detail = MusicDetail.Album(album) }
+                            AlbumRow(album) {
+                                noteSearch()
+                                vm.detail = MusicDetail.Album(album)
+                            }
                         }
                     }
 
@@ -286,7 +315,10 @@ fun MusicScreen(
                         contentPadding = PaddingValues(bottom = 16.dp)
                     ) {
                         items(vm.filteredArtists) { artist ->
-                            ArtistRow(artist) { vm.detail = MusicDetail.Artist(artist) }
+                            ArtistRow(artist) {
+                                noteSearch()
+                                vm.detail = MusicDetail.Artist(artist)
+                            }
                         }
                     }
 
@@ -316,6 +348,64 @@ fun MusicScreen(
             item = target,
             onDismiss = { playlistTarget = null }
         )
+    }
+}
+
+/**
+ * 「最近搜索」面板。
+ *
+ * 只在搜索框**空着**的时候出现 —— 一开始打字，下面就换成筛选结果。
+ * 点词条：填进搜索框并直接筛；点词条右边的 ×：删掉这一条；右上角「清空」：全删。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SearchHistoryPanel(
+    items: List<String>,
+    onPick: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    onClear: () -> Unit
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 8.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "最近搜索",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onClear) { Text("清空") }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            items.forEach { item ->
+                AssistChip(
+                    onClick = { onPick(item) },
+                    label = { Text(item, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    trailingIcon = {
+                        // 点 × 只删这一条，不触发词条本身的「再搜一次」
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clickable { onRemove(item) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "删掉这条记录",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                )
+            }
+        }
     }
 }
 

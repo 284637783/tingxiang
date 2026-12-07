@@ -24,6 +24,8 @@ import com.offlinelisten.booktts.core.music.MusicLibrary
 import com.offlinelisten.booktts.core.music.MusicState
 import com.offlinelisten.booktts.core.music.Playlist
 import com.offlinelisten.booktts.core.music.PlaylistStore
+import com.offlinelisten.booktts.core.music.SearchHistory
+import com.offlinelisten.booktts.core.music.SearchHistoryStore
 import com.offlinelisten.booktts.core.music.TrackStore
 import com.offlinelisten.booktts.service.MusicService
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +57,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     private val controller = MusicController.get(app)
     private val playlistStore = PlaylistStore(app)
     private val trackStore = TrackStore(app)
+    private val searchHistoryStore = SearchHistoryStore(app)
 
     val musicState: StateFlow<MusicState> = controller.state
 
@@ -87,6 +90,45 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     var query by mutableStateOf("")
     var searching by mutableStateOf(false)
 
+    /** 最近的搜索词：新的在前，最多 [SearchHistory.MAX] 条，跨重启留着 */
+    var searchHistory by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    /**
+     * 记一条搜索词。
+     *
+     * 只在**这次搜索真的用上了**的时候调用（点了搜索结果、或者按了键盘的搜索键），
+     * 免得打了一半的词也塞进历史里。
+     */
+    fun rememberSearch(raw: String) {
+        val next = SearchHistory.add(searchHistory, raw)
+        if (next == searchHistory) return
+        searchHistory = next
+        searchHistoryStore.save(next)
+    }
+
+    /** 点了一条历史记录：填进搜索框直接筛 */
+    fun applySearchHistory(item: String) {
+        query = item
+        searching = true
+        rememberSearch(item)
+    }
+
+    /** 删掉一条历史记录 */
+    fun removeSearchHistory(item: String) {
+        val next = SearchHistory.remove(searchHistory, item)
+        if (next == searchHistory) return
+        searchHistory = next
+        searchHistoryStore.save(next)
+    }
+
+    /** 清空历史记录 */
+    fun clearSearchHistory() {
+        if (searchHistory.isEmpty()) return
+        searchHistory = emptyList()
+        searchHistoryStore.clear()
+    }
+
     var detail by mutableStateOf<MusicDetail?>(null)
 
     var playlists by mutableStateOf<List<Playlist>>(emptyList())
@@ -99,6 +141,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     init {
         playlists = playlistStore.load()
         library = trackStore.load()
+        searchHistory = searchHistoryStore.load()
     }
 
     val albums: List<AlbumGroup> get() = MusicLibrary.groupAlbums(library)
