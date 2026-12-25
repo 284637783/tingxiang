@@ -16,6 +16,7 @@ import com.offlinelisten.booktts.core.music.AlbumGroup
 import com.offlinelisten.booktts.core.music.ArtistGroup
 import com.offlinelisten.booktts.core.music.AudioItem
 import com.offlinelisten.booktts.core.music.AudioScanner
+import com.offlinelisten.booktts.core.music.ExternalAudio
 import com.offlinelisten.booktts.core.music.LyricCandidate
 import com.offlinelisten.booktts.core.music.LrcParser
 import com.offlinelisten.booktts.core.music.LyricsFetcher
@@ -32,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.nio.charset.Charset
 
 /** 音乐库的分区 */
@@ -203,7 +205,20 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         trackStore.save(library)
         playlists = playlists.map { p -> p.copy(trackIds = p.trackIds - item.id) }
         playlistStore.save(playlists)
+        // 自己复制进来的副本顺手删掉，别在应用目录里留垃圾
+        deleteManagedCopy(item.uriString)
         notice = "已从曲库移除「${item.displayTitle}」"
+    }
+
+    /** 删掉我们复制进应用目录的那份文件；不是我们的副本就不动 */
+    private fun deleteManagedCopy(uriString: String) {
+        val ctx = getApplication<Application>()
+        if (!ExternalAudio.isManagedCopy(uriString, ctx.filesDir)) return
+        try {
+            File(uriString.removePrefix("file://")).delete()
+        } catch (e: Throwable) {
+            // 删不掉就算了，只是留个文件而已
+        }
     }
 
     /** 这个 Uri 是否已经在曲库里 */
@@ -229,27 +244,40 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 把外部 Uri 读成一条曲目信息 */
+    /**
+     * 把外部 Uri 读成一条曲目信息。
+     *
+     * 授权分两种情况：
+     *  - **能拿到持久的读权限**（系统文件选择器选的文件就是这种）：
+     *    直接用原来的 Uri，重启后照样能播，也不占应用空间；
+     *  - **拿不到**（微信、网盘分享过来的通常是一次性授权）：
+     *    把文件**复制到应用自己的目录**。不复制的话，
+     *    曲库里会留下一首「授权一过期就打不开」的歌，比不记还糟。
+     */
     private fun resolveExternalUri(uri: Uri): AudioItem? {
         val ctx = getApplication<Application>()
+        val displayName = queryDisplayName(uri)
+
         // 持久化读权限：只在本次会话可读的话，重启后就播不了了
-        try {
+        val persistable = try {
             ctx.contentResolver.takePersistableUriPermission(
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
+            true
         } catch (e: Throwable) {
-            // 有些提供方不支持持久化，忽略
+            // 有些提供方不支持持久化（一次性授权就是这种）
+            false
         }
+        val finalUri: Uri = if (persistable) uri else (copyToLibrary(uri, displayName) ?: uri)
 
-        val name = queryDisplayName(uri)
         var title = ""
         var artist = ""
         var album = ""
         var duration = 0L
         try {
             val retriever = MediaMetadataRetriever()
-            retriever.setDataSource(ctx, uri)
+            retriever.setDataSource(ctx, finalUri)
             title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE).orEmpty()
             artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).orEmpty()
             album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM).orEmpty()
@@ -260,9 +288,9 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             // 元数据读不到就用文件名顶上
         }
 
-        val finalTitle = title.ifBlank { name.substringBeforeLast('.', name) }
+        val finalTitle = title.ifBlank { nameWithoutExt(displayName) }
         return AudioItem(
-            id = AudioItem.externalId(uri.toString()),
+            id = AudioItem.externalId(finalUri.toString()),
             title = finalTitle,
             artist = artist,
             album = album,
@@ -272,9 +300,38 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             sizeBytes = 0L,
             dateAddedSec = System.currentTimeMillis() / 1000,
             folder = "",
-            mimeType = ctx.contentResolver.getType(uri) ?: "",
-            uriString = uri.toString()
+            mimeType = ctx.contentResolver.getType(finalUri) ?: "",
+            uriString = finalUri.toString()
         )
+    }
+
+    /**
+     * 把外部文件复制到应用自己的目录，返回本地文件的 Uri。
+     *
+     * 复制失败就返回 null —— 调用方会退回用原来的 Uri（这次能播，只是重启后可能不行）。
+     */
+    private fun copyToLibrary(uri: Uri, displayName: String): Uri? {
+        val ctx = getApplication<Application>()
+        return try {
+            val dir = ExternalAudio.dirOf(ctx.filesDir)
+            if (!dir.exists() && !dir.mkdirs()) return null
+            val target = File(dir, ExternalAudio.localFileName(displayName, uri.toString()))
+            if (!target.exists()) {
+                // 先写临时文件再改名：中途失败不会留下一个半个的 mp3
+                val tmp = File(dir, target.name + ".part")
+                val input = ctx.contentResolver.openInputStream(uri) ?: return null
+                input.use { i ->
+                    tmp.outputStream().use { o -> i.copyTo(o) }
+                }
+                if (!tmp.renameTo(target)) {
+                    tmp.delete()
+                    return null
+                }
+            }
+            Uri.fromFile(target)
+        } catch (e: Throwable) {
+            null
+        }
     }
 
     /** 播放一组曲目 */
@@ -285,27 +342,35 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 播放外部传入的音频 Uri（比如从文件管理器里直接点开的 mp3）。
-     * 这种文件不在媒体库里，所以单独构造一条曲目信息。
+     * 播放外部应用分享进来的音频 Uri（比如从微信、网盘分享过来的 mp3）。
+     *
+     * **先入曲库再播**：以前这里只是临时播一下 —— 播完就没了，
+     * 曲库里也找不到，用户想再听一次都找不到。
+     * 现在分享过来的文件会自动留在曲库里（复制到应用目录，授权过期也能播），
+     * 然后**像在曲库里点它一下那样**播：队列就是曲库，这首在它自己的位置上。
      */
     fun playExternalUri(uri: Uri) {
-        val displayName = queryDisplayName(uri)
-        val item = AudioItem(
-            id = AudioItem.externalId(uri.toString()),
-            title = displayName.substringBeforeLast('.', displayName),
-            artist = "",
-            album = "",
-            albumId = -1,
-            durationMs = 0,
-            track = 0,
-            sizeBytes = 0,
-            dateAddedSec = 0,
-            folder = "",
-            mimeType = "",
-            uriString = uri.toString()
-        )
-        controller.playQueue(listOf(item), 0, "外部文件")
-        MusicService.start(getApplication())
+        viewModelScope.launch {
+            val item = withContext(Dispatchers.IO) { resolveExternalUri(uri) }
+            if (item == null) {
+                notice = "没能读取这个音频文件"
+                return@launch
+            }
+            val merged = MusicLibrary.mergeExternal(library, item)
+            val isNew = merged.library.size > library.size
+            library = merged.library
+            trackStore.save(library)
+            notice = if (isNew) {
+                "已添加到曲库：${item.displayTitle}"
+            } else {
+                "已在曲库里：${item.displayTitle}"
+            }
+            // 队列跟曲库一致 —— 和在曲库里点它一下是一回事
+            val queue = MusicLibrary.sortByTitle(library)
+            val index = queue.indexOfFirst { it.uriString == item.uriString }.coerceAtLeast(0)
+            controller.playQueue(queue, index, "全部歌曲")
+            MusicService.start(getApplication())
+        }
     }
 
     private fun queryDisplayName(uri: Uri): String {
@@ -322,6 +387,9 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             uri.lastPathSegment ?: "未知曲目"
         }
     }
+
+    /** 文件名去掉扩展名 */
+    private fun nameWithoutExt(name: String): String = name.substringBeforeLast('.', name)
 
     fun toggle() {
         if (controller.state.value.playing) {

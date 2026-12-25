@@ -321,21 +321,42 @@ object Polyphone {
      * 只在"读音与默认读音不同"时才加标注 —— 默认读音本来就是引擎的默认行为，
      * 无差别标注会让整段文本塞满 [=de] 之类的噪声。
      *
+     * @param contextBefore 紧挨在本段**之前**的原文。用来判断段首那个字。
+     * @param contextAfter 紧挨在本段**之后**的原文。用来判断段尾那个字。
+     *
+     * ## 为什么要跨段
+     *
+     * 触发词经常落在段落外面，中文电子书又常常一句一段：
+     * 「银」在上一段末尾、「行」在下一段开头，两个字合起来才是「银行」。
+     * 只看本段的话，段尾那个字永远等不到后文，只能按默认读音念 ——
+     * 听起来就是「这个字的声调好怪」。
+     * 把相邻段落接进来一起判断，段尾字与段首字就都能定准。
+     *
      * 注意（Android）：这里保留 ArkTS 的 [=pinyin] 内部标记原样输出。
      * Android 语音引擎不识别该标记，后续由 PhonemeAnnotator / SsmlBuilder
      * 负责把它改写成 <phoneme alphabet="ipa" ph="..."> 或彻底删除。
      */
-    fun annotatePolyphones(text: String): String {
+    fun annotatePolyphones(
+        text: String,
+        contextBefore: String = "",
+        contextAfter: String = ""
+    ): String {
         if (text.isEmpty()) {
             return text
         }
+        // 相邻段落各取一段拼到前后，判定窗口（前后各 WINDOW 个字）
+        // 自然就能跨过段落边界。
+        val prefix: String = if (contextBefore.isEmpty()) "" else contextBefore.takeLast(WINDOW * 2)
+        val suffix: String = if (contextAfter.isEmpty()) "" else contextAfter.take(WINDOW * 2)
+        val combined: String = prefix + text + suffix
+        val offset: Int = prefix.length
         val out = StringBuilder()
         var changed = false
         for (i in text.indices) {
             val ch: Char = text[i]
             val entry: PolyphoneEntry? = DICT[ch.toString()]
             if (entry != null) {
-                val pinyin: String = resolvePinyin(text, i)
+                val pinyin: String = resolvePinyin(combined, offset + i)
                 if (pinyin.isNotEmpty() && pinyin != entry.defaultPinyin) {
                     out.append("[=").append(pinyin).append("]")
                     changed = true

@@ -14,6 +14,20 @@ import java.security.MessageDigest
  */
 class WavCache(private val dir: File) {
 
+    companion object {
+        /**
+         * 电平处理的版本号。
+         *
+         * 归一化算法一改，**旧缓存必须作废** ——
+         * 不然升级之后播放的还是老电平的老音频，
+         * 用户看到的就是「明明改了，音量一点没变」。
+         */
+        const val LEVEL_VERSION = 3
+
+        /** 默认的电平标记（电平增强关闭） */
+        const val LEVEL_TAG_DEFAULT = "L$LEVEL_VERSION-off"
+    }
+
     init {
         if (!dir.exists()) dir.mkdirs()
     }
@@ -39,7 +53,8 @@ class WavCache(private val dir: File) {
         speed: Float,
         pitch: Float,
         usePhoneme: Boolean,
-        useSsml: Boolean
+        useSsml: Boolean,
+        levelTag: String = LEVEL_TAG_DEFAULT
     ): String {
         val raw = StringBuilder()
         raw.append(voiceId).append('|')
@@ -47,6 +62,11 @@ class WavCache(private val dir: File) {
         raw.append(Math.round(pitch * 100f)).append('|')
         raw.append(if (usePhoneme) 1 else 0).append('|')
         raw.append(if (useSsml) 1 else 0).append('|')
+        // 电平处理也要进键：
+        //  1) 归一化算法一改，旧缓存就得作废 —— 否则升级后播的还是老电平的老音频，
+        //     看起来就是「改了也没用」（v1.10.13 就是栽在这儿）；
+        //  2) 电平档位一改，文件内容就不一样，也不能复用。
+        raw.append(levelTag).append('|')
         raw.append(text)
         return sha1(raw.toString())
     }

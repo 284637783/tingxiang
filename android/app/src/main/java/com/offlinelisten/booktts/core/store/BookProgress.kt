@@ -57,7 +57,35 @@ object BookProgress {
         // 越界的下标 / 负的字数都当 0，别让进度变成负数
         return (base + charInChapter).coerceAtLeast(0)
     }
+
+    /**
+     * 推进进度之后的「已读完」标记。
+     *
+     * **只加不减**：正常往下读的时候不该把「读完」抹掉，
+     * 否则书架上的状态会来回跳。
+     */
+    fun mergeFinished(current: Boolean, reachedEnd: Boolean): Boolean =
+        current || reachedEnd
+
+    /**
+     * 「读完重读」之后，这本书应该回到什么状态。
+     *
+     * 进度归零、**已读完标记清掉** —— 书架上那个「已读完」必须消失，
+     * 不然进度条还是满的，用户点了播放却看着像没生效。
+     */
+    fun restartedProgress(): ProgressState = ProgressState(
+        chapterIndex = 0,
+        charProgress = 0,
+        finished = false
+    )
 }
+
+/** 一本书的进度状态（章节 / 章内字数 / 是否读完） */
+data class ProgressState(
+    val chapterIndex: Int,
+    val charProgress: Int,
+    val finished: Boolean
+)
 
 /**
  * 这本书的已读百分比，界面直接用这个。

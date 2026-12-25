@@ -122,6 +122,8 @@ class TtsEngine(private val context: Context) {
         usingNeural = true
         // 内置神经语音只认纯文本，SSML 一律不发
         setSsmlSupport(SsmlSupport.NO)
+        setPhonemeSupport(SsmlSupport.NO)
+        setSsmlExtrasSupport(SsmlSupport.NO)
         val name = NeuralSpeakers.voiceName(sid)
         voiceId = name
         actualVoiceName = name
@@ -154,7 +156,11 @@ class TtsEngine(private val context: Context) {
             sid = sid,
             speed = speed,
             file = file,
-            onDone = { onUtteranceDone?.invoke(utteranceId) },
+            onDone = {
+                // 合成完了：先把电平归一化，再通知上层播放
+                normalizeLevel(file)
+                onUtteranceDone?.invoke(utteranceId)
+            },
             onError = { onUtteranceError?.invoke(utteranceId) }
         )
     }
@@ -181,12 +187,66 @@ class TtsEngine(private val context: Context) {
     var onUtteranceDone: ((String) -> Unit)? = null
     var onUtteranceError: ((String) -> Unit)? = null
 
+    /**
+     * 合成出来的音频要不要做**电平归一化**，以及归到什么响度。
+     *
+     * TTS 引擎输出的是「讲话用的音量」（峰值一般只到 -10 ~ -20 dBFS），
+     * 音乐却是按满刻度做的。放在同一个系统音量下听，
+     * 听享就比别的音乐播放器小一大截 —— 这正是用户反馈的问题。
+     *
+     * 打开后每一段合成音频都会被拉到人声播报的常规响度。
+     */
+    @Volatile
+    var boostMode: WavLevel.Mode = WavLevel.Mode.NORMAL
+
+    /** 正在合成中的任务：utteranceId -> 落盘文件（合成完成后要归一化） */
+    private val pendingFiles = java.util.concurrent.ConcurrentHashMap<String, File>()
+
+    /** 已经记过多少条「归一化成功」的电平日志了（避免把播放日志刷爆） */
+    private val levelLogCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 已经记过多少条「归一化失败」的电平日志了 */
+    private val levelFailLogCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
+     * 把合成出来的音频电平归一化。
+     *
+     * 失败就原样保留：音量小一点只是不够爽，音频坏了那就真没法听了。
+     */
+    private fun normalizeLevel(file: File) {
+        val mode = boostMode
+        if (mode == WavLevel.Mode.OFF) return
+        try {
+            val r = WavLevel.normalizeFileDetailed(file, mode.targetRms)
+            if (r.ok) {
+                // 成功只记前三条：播放日志要留给别的信息，不能被电平刷爆
+                if (levelLogCount.incrementAndGet() <= 3) {
+                    com.offlinelisten.booktts.core.player.PlaybackEventLog.log(
+                        "电平",
+                        "${mode.label}档：${r.summary()}"
+                    )
+                }
+            } else {
+                // 失败最多记五条 —— 但失败原因最重要（是不是引擎输出的格式应用处理不了），
+                // 所以第一条一定要留下
+                if (levelFailLogCount.incrementAndGet() <= 5) {
+                    com.offlinelisten.booktts.core.player.PlaybackEventLog.log(
+                        "电平",
+                        "${mode.label}档未处理：${r.summary()}"
+                    )
+                }
+            }
+        } catch (e: Throwable) {
+            // 忽略
+        }
+    }
+
     // ---------------------------------------------------------------- SSML 支持探测
 
     /**
-     * 当前引擎认不认 SSML 标签。
+     * 当前引擎认不认 `<speak>` / `<phoneme>` 标签。
      *
-     * 认的引擎会把 `<speak>` `<voice gender>` `<phoneme>` `<break>` 解析成语音指令；
+     * 认的引擎会把标签解析成语音指令；
      * 不认的引擎**把标签名当普通文字念出来** —— `<speak>` 就是「speak 小于」，
      * `</speak>` 就是「speak 大于」。
      *
@@ -199,45 +259,160 @@ class TtsEngine(private val context: Context) {
     var ssmlSupport: SsmlSupport = SsmlSupport.UNKNOWN
         private set
 
+    /**
+     * 当前引擎认不认 `<phoneme>` 标签。
+     *
+     * 多音字纠偏（重庆读 chóng、银行读 háng）全靠它。
+     * 单独拎出来是因为有的引擎认 `<phoneme>` 却不认 `<voice gender>`，
+     * 不能因为后者不被认就把前者一起关掉。
+     */
+    @Volatile
+    var phonemeSupport: SsmlSupport = SsmlSupport.UNKNOWN
+        private set
+
+    /**
+     * 当前引擎认不认 `<voice gender>` / `<break>` 标签。
+     *
+     * 这两个只影响「换男声」和「插入停顿」，属于锦上添花。
+     */
+    @Volatile
+    var ssmlExtrasSupport: SsmlSupport = SsmlSupport.UNKNOWN
+        private set
+
     /** 探测结果出来时回调（主线程），上层用来刷新界面 */
     var onSsmlSupportChanged: ((SsmlSupport) -> Unit)? = null
 
-    private var ssmlProbeId: String? = null
-    private var ssmlProbeFile: File? = null
+    /** 探测的三个阶段 */
+    private enum class ProbeStep {
+        /** 基准：纯文本 */
+        PLAIN,
+
+        /** 核心：<speak> + <phoneme> */
+        CORE,
+
+        /** 附加：<voice gender> + <break> */
+        EXTRA
+    }
+
+    private var probeStep: ProbeStep? = null
+    private var probeId: String? = null
+    private var probeFile: File? = null
+
+    /** 纯文本基准时长（毫秒） */
+    private var probeBaselineMs: Long? = null
+
+    /** 这次探测要不要顺带探一下附加标签 */
+    private var probeWantsExtras: Boolean = false
+
+    /**
+     * 用户是不是开着 SSML。
+     *
+     * 开着才需要顺带探 `<voice gender>` / `<break>` ——
+     * 不开的话探了也是白探，白白让引擎多合成一段。
+     */
+    @Volatile
+    var wantSsmlExtras: Boolean = false
 
     /**
      * 探测当前引擎是否支持 SSML。
      *
-     * 合成一段带标签的短音频，量一下时长：引擎要是把标签念出来了，
-     * 时长会明显变长。结论会写进 [ssmlSupport]，并回调 [onSsmlSupportChanged]。
+     * 合成两段**内容相同**的音频：一段纯文本、一段带标签，比较时长比。
+     * 引擎认标签 → 两段一样长；不认 → 它把标签念出来，那段会长好几倍。
+     *
+     * 用比值而不是固定阈值，是为了不让**慢引擎**被误判成「不支持」 ——
+     * 以前用的 1.5 秒阈值，冷启动慢一点的引擎就被判成不支持，
+     * 多音字纠偏从此再也没生效过。
      */
-    fun probeSsmlSupport() {
+    fun probeSsmlSupport(wantExtras: Boolean = this.wantSsmlExtras) {
         if (usingNeural) {
             // 内置神经语音是自己跑推理的，只认纯文本
             setSsmlSupport(SsmlSupport.NO)
+            setPhonemeSupport(SsmlSupport.NO)
+            setSsmlExtrasSupport(SsmlSupport.NO)
             return
         }
+        probeBaselineMs = null
+        probeWantsExtras = wantExtras
+        startProbe(ProbeStep.PLAIN, SsmlProbe.PLAIN_TEXT)
+    }
+
+    /** 开始一次探测合成 */
+    private fun startProbe(step: ProbeStep, text: String) {
         val t = tts ?: return
         if (!isReady) return
-        val f = File(context.cacheDir, "ssml-probe.wav")
+        // 文件名带上时间戳：上一轮探测可能还在写同一个文件，
+        // 共用文件名会把两段音频搅在一起，量出来的时长就废了。
+        val stamp = System.currentTimeMillis()
+        val f = File(context.cacheDir, "ssml-probe-" + step.name.lowercase() + "-" + stamp + ".wav")
         try {
             if (f.exists()) f.delete()
         } catch (e: Throwable) {
             // 忽略
         }
-        val id = "probe_ssml_${System.currentTimeMillis()}"
-        ssmlProbeId = id
-        ssmlProbeFile = f
+        val id = "probe_ssml_" + step.name.lowercase() + "_" + stamp
+        probeStep = step
+        probeId = id
+        probeFile = f
         try {
             val params = Bundle()
             params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id)
-            if (t.synthesizeToFile(SsmlProbe.PROBE_TEXT, params, f, id) != TextToSpeech.SUCCESS) {
-                ssmlProbeId = null
-                ssmlProbeFile = null
+            if (t.synthesizeToFile(text, params, f, id) != TextToSpeech.SUCCESS) {
+                clearProbe()
+                onProbeFailed(step)
             }
         } catch (e: Throwable) {
-            ssmlProbeId = null
-            ssmlProbeFile = null
+            clearProbe()
+            onProbeFailed(step)
+        }
+    }
+
+    private fun clearProbe() {
+        probeStep = null
+        probeId = null
+        probeFile = null
+    }
+
+    /** 这一步测不出来 */
+    private fun onProbeFailed(step: ProbeStep) {
+        when (step) {
+            ProbeStep.PLAIN -> {
+                setSsmlSupport(SsmlSupport.UNKNOWN)
+                setPhonemeSupport(SsmlSupport.UNKNOWN)
+            }
+            ProbeStep.CORE -> {
+                setSsmlSupport(SsmlSupport.UNKNOWN)
+                setPhonemeSupport(SsmlSupport.UNKNOWN)
+            }
+            ProbeStep.EXTRA -> {
+                setSsmlExtrasSupport(SsmlSupport.UNKNOWN)
+            }
+        }
+    }
+
+    /** 这一步测完了 */
+    private fun finishProbe(step: ProbeStep, durationMs: Long?) {
+        when (step) {
+            ProbeStep.PLAIN -> {
+                if (durationMs == null || durationMs <= 0L) {
+                    setSsmlSupport(SsmlSupport.UNKNOWN)
+                    setPhonemeSupport(SsmlSupport.UNKNOWN)
+                    return
+                }
+                probeBaselineMs = durationMs
+                startProbe(ProbeStep.CORE, SsmlProbe.CORE_TEXT)
+            }
+            ProbeStep.CORE -> {
+                val v = SsmlProbe.verdict(durationMs, probeBaselineMs)
+                setSsmlSupport(v)
+                setPhonemeSupport(v)
+                // 附加标签只有用户主动开了 SSML 才需要探
+                if (v == SsmlSupport.YES && probeWantsExtras) {
+                    startProbe(ProbeStep.EXTRA, SsmlProbe.EXTRA_TEXT)
+                }
+            }
+            ProbeStep.EXTRA -> {
+                setSsmlExtrasSupport(SsmlProbe.verdict(durationMs, probeBaselineMs))
+            }
         }
     }
 
@@ -247,22 +422,16 @@ class TtsEngine(private val context: Context) {
         main.post { onSsmlSupportChanged?.invoke(value) }
     }
 
-    /** 探测音频回来了：量时长、定结论。 */
-    private fun finishSsmlProbe() {
-        val f = ssmlProbeFile
-        ssmlProbeId = null
-        ssmlProbeFile = null
-        val dur = try {
-            f?.let { WavProbe.durationMs(it) }
-        } catch (e: Throwable) {
-            null
-        }
-        setSsmlSupport(SsmlProbe.verdict(dur))
-        try {
-            f?.delete()
-        } catch (e: Throwable) {
-            // 忽略
-        }
+    private fun setPhonemeSupport(value: SsmlSupport) {
+        if (phonemeSupport == value) return
+        phonemeSupport = value
+        main.post { onSsmlSupportChanged?.invoke(ssmlSupport) }
+    }
+
+    private fun setSsmlExtrasSupport(value: SsmlSupport) {
+        if (ssmlExtrasSupport == value) return
+        ssmlExtrasSupport = value
+        main.post { onSsmlSupportChanged?.invoke(ssmlSupport) }
     }
 
     fun init(onReady: (Boolean) -> Unit) {
@@ -314,6 +483,7 @@ class TtsEngine(private val context: Context) {
             refreshVoices(t)
             refreshActualVoice(t)
             t.setOnUtteranceProgressListener(progressListener)
+            applyMediaAudioAttributes(t)
             isReady = true
             // 引擎好了就探一次 SSML —— 认不认标签，决定了后面会不会听到
             // 「speak 小于」「speak 大于」这种莫名其妙的东西。
@@ -442,7 +612,9 @@ class TtsEngine(private val context: Context) {
             usingNeural = false
             neuralSid = -1
             // 之前用的是内置神经语音（判成不支持 SSML），现在换回系统引擎要重新探一次
-            if (ssmlSupport == SsmlSupport.NO) probeSsmlSupport()
+            if (ssmlSupport == SsmlSupport.NO) {
+                probeSsmlSupport()
+            }
         }
         return ok
     }
@@ -485,6 +657,8 @@ class TtsEngine(private val context: Context) {
             neuralSid = -1
             // 新引擎的 SSML 能力要重新探
             setSsmlSupport(SsmlSupport.UNKNOWN)
+            setPhonemeSupport(SsmlSupport.UNKNOWN)
+            setSsmlExtrasSupport(SsmlSupport.UNKNOWN)
             try {
                 val listener = TextToSpeech.OnInitListener { status ->
                     main.post enginePost@{
@@ -544,7 +718,11 @@ class TtsEngine(private val context: Context) {
             if (file.exists()) file.delete()
             val params = Bundle()
             params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
-            t.synthesizeToFile(text, params, file, utteranceId) == TextToSpeech.SUCCESS
+            // 先记下这次合成落在哪个文件上：引擎写完之后要把电平归一化
+            pendingFiles[utteranceId] = file
+            val ok = t.synthesizeToFile(text, params, file, utteranceId) == TextToSpeech.SUCCESS
+            if (!ok) pendingFiles.remove(utteranceId)
+            ok
         } catch (e: Throwable) {
             false
         }
@@ -582,6 +760,31 @@ class TtsEngine(private val context: Context) {
             t.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
         } catch (e: Throwable) {
             // 忽略
+        }
+    }
+
+    /**
+     * 告诉引擎：朗读时用**媒体通道**发声。
+     *
+     * 引擎「直接朗读」（speak）这条路，音频是**引擎自己播**的，
+     * 用什么通道由引擎决定 —— 不少引擎默认走
+     * 「辅助功能 / 语音」通道（STREAM_ACCESSIBILITY），
+     * 那个通道在车机上是**另一个音量域**，默认比媒体小一大截。
+     * 于是听享在引擎直读时就会比别的播放器小声，而且改播放器的音频属性也没用。
+     *
+     * 这里显式告诉引擎走 USAGE_MEDIA / CONTENT_TYPE_MUSIC，
+     * 和播放器的通道保持一致。引擎不认这个设置也不影响别的功能。
+     */
+    private fun applyMediaAudioAttributes(t: TextToSpeech) {
+        try {
+            t.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+        } catch (e: Throwable) {
+            // 有些引擎/ROM 不认这个设置，忽略即可
         }
     }
 
@@ -684,10 +887,26 @@ class TtsEngine(private val context: Context) {
                     main.post { restorePreviewVoice() }
                 }
                 // SSML 探测任务：自己处理完就不要再往上抛了
-                if (id == ssmlProbeId) {
-                    finishSsmlProbe()
+                if (id == probeId) {
+                    val step = probeStep
+                    val f = probeFile
+                    clearProbe()
+                    val dur = try {
+                        f?.let { WavProbe.durationMs(it) }
+                    } catch (e: Throwable) {
+                        null
+                    }
+                    try {
+                        f?.delete()
+                    } catch (e: Throwable) {
+                        // 忽略
+                    }
+                    if (step != null) finishProbe(step, dur)
                     return@let
                 }
+                // 合成完成了：先把电平归一化，再通知上层播放。
+                // （系统引擎直接把文件写好了，文件路径在上面记着）
+                pendingFiles.remove(id)?.let { normalizeLevel(it) }
                 onUtteranceDone?.invoke(id)
             }
         }
@@ -696,11 +915,11 @@ class TtsEngine(private val context: Context) {
         @Suppress("DEPRECATION")
         override fun onError(utteranceId: String?) {
             utteranceId?.let { id ->
-                if (id == ssmlProbeId) {
-                    ssmlProbeId = null
-                    ssmlProbeFile = null
+                if (id == probeId) {
+                    val step = probeStep
+                    clearProbe()
                     // 测不出来 = 不知道 = 按不支持处理（安全第一）
-                    setSsmlSupport(SsmlSupport.UNKNOWN)
+                    if (step != null) onProbeFailed(step)
                     return@let
                 }
                 onUtteranceError?.invoke(id)
@@ -709,10 +928,10 @@ class TtsEngine(private val context: Context) {
 
         override fun onError(utteranceId: String?, errorCode: Int) {
             utteranceId?.let { id ->
-                if (id == ssmlProbeId) {
-                    ssmlProbeId = null
-                    ssmlProbeFile = null
-                    setSsmlSupport(SsmlSupport.UNKNOWN)
+                if (id == probeId) {
+                    val step = probeStep
+                    clearProbe()
+                    if (step != null) onProbeFailed(step)
                     return@let
                 }
                 onUtteranceError?.invoke(id)

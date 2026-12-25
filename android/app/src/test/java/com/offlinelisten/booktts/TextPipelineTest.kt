@@ -129,6 +129,48 @@ class TextPipelineTest {
         assertFalse("不应无谓标注，实际: $out", out.contains("[=de]"))
     }
 
+    // ------------------------------------------------------------ 多音字跨段上下文
+
+    @Test
+    fun `段首字能借上一段的触发词`() {
+        // 「银」在上一段末尾、「行」在下一段开头，两个字合起来才是「银行」。
+        // 只看本段的话，段首那个字永远等不到前文，只能按默认读音念。
+        val out = Polyphone.annotatePolyphones("行里", contextBefore = "他把钱存进银")
+        assertEquals("[=háng]行里", out)
+    }
+
+    @Test
+    fun `段尾字能借下一段的触发词`() {
+        // 「行」在段尾、「业」在下一段开头 —— 「行业」读 háng
+        val out = Polyphone.annotatePolyphones("这行", contextAfter = "业竞争激烈")
+        assertEquals("这[=háng]行", out)
+    }
+
+    @Test
+    fun `没有上下文时行为不变`() {
+        assertEquals("[=chóng]重庆", Polyphone.annotatePolyphones("重庆"))
+        assertEquals("银[=háng]行", Polyphone.annotatePolyphones("银行"))
+    }
+
+    @Test
+    fun `相邻段落不会影响段内判定`() {
+        // 上下文只是把判定窗口接长，段内本来就对的读音不能被改坏
+        assertEquals("[=chóng]重庆", Polyphone.annotatePolyphones("重庆", "前面的话", "后面的话"))
+    }
+
+    @Test
+    fun `跨段上下文不会改变正文`() {
+        val out = Polyphone.annotatePolyphones("行里", contextBefore = "他把钱存进银")
+        assertEquals("行里", PhonemeAnnotator.stripMarkers(out))
+    }
+
+    @Test
+    fun `管线也能把相邻段落传进去`() {
+        val settings = TextSettings(correctPolyphone = true)
+        val out = TextPipeline.prepareText("行里", settings, "他把钱存进银", "")
+        assertTrue("应含 háng，实际: $out", out.contains("[=háng]"))
+    }
+
     // ------------------------------------------------------------ 拼音转 IPA
 
     @Test

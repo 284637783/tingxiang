@@ -111,12 +111,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 判断这个 Uri 是不是音频文件 */
+    /**
+     * 判断这个 Uri 是不是音频文件。
+     *
+     * 分享过来的音频要能被认出来、送到音乐播放器去，
+     * 认错了就变成「把 mp3 当电子书导进书架」。
+     *
+     * 三个依据，从可靠到不可靠依次用：
+     *  1. 内容提供方给的 MIME 类型（最准）；
+     *  2. Intent 里的类型 —— 但分享方经常偷懒只给通配类型，这时不能作为依据；
+     *  3. 文件名的扩展名（最兜底）。
+     */
     private fun isAudioUri(uri: Uri, intent: Intent?): Boolean {
-        val type = intent?.type ?: runCatching { contentResolver.getType(uri) }.getOrNull() ?: ""
-        if (type.startsWith("audio/")) return true
-        val ext = uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase() ?: ""
-        return ext in AudioScanner.SUPPORTED_EXTENSIONS
+        val resolverType: String =
+            runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
+        if (resolverType.startsWith("audio/")) return true
+
+        val intentType: String = intent?.type.orEmpty()
+        if (intentType.startsWith("audio/")) return true
+
+        // 类型说不清就看扩展名：Uri 的最后一段有时是纯数字（微信就是这样），
+        // 所以还要查一次真实文件名。
+        val name: String = queryDisplayName(uri)
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext in AudioScanner.SUPPORTED_EXTENSIONS) return true
+        val seg = uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase() ?: ""
+        return seg in AudioScanner.SUPPORTED_EXTENSIONS
+    }
+
+    /** 查内容提供方给的显示名 */
+    private fun queryDisplayName(uri: Uri): String {
+        return try {
+            contentResolver
+                .query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { c ->
+                    val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                }
+                ?: uri.lastPathSegment
+                ?: ""
+        } catch (e: Throwable) {
+            uri.lastPathSegment ?: ""
+        }
     }
 
     companion object {

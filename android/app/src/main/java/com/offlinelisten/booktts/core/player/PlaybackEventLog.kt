@@ -65,6 +65,23 @@ object PlaybackEventLog {
     }
 
     /**
+     * 立刻把日志写盘（同步）。
+     *
+     * 崩溃的时候进程马上就要死了 —— 异步的写盘很可能来不及，
+     * 所以崩溃处理器必须用这个同步版本，否则最关键的那条记录会丢。
+     */
+    fun flushBlocking() {
+        synchronized(lock) {
+            flushScheduled = false
+            val f = file ?: return
+            val text = entries.joinToString("\n") { e ->
+                "${e.time}|${sanitize(e.kind)}|${sanitize(e.detail)}"
+            }
+            runCatching { f.writeText(text) }
+        }
+    }
+
+    /**
      * 记一条事件。
      *
      * 写盘放到后台线程，而且做了合并：短时间内连着记好几条时只写一次。

@@ -5,7 +5,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/platform-Android%20%7C%20HarmonyOS%20NEXT-brightgreen.svg" alt="Platform">
-    <img src="https://img.shields.io/badge/tests-275%20passed-success.svg" alt="275 tests passed">
+    <img src="https://img.shields.io/badge/tests-322%20passed-success.svg" alt="322 tests passed">
     <img src="https://img.shields.io/badge/network-lyrics%20only%20%28optional%29-orange.svg" alt="Network">
   </p>
 </div>
@@ -38,7 +38,8 @@
 |---|---|
 | **六种格式** | EPUB / TXT / PDF / MOBI(AZW3) / DOCX / FB2，自动识别魔数，不需要选扩展名 |
 | **中文数字读法** | 「2005 年」「3.5 公里」读成「二〇〇五年」「三点五公里」，不是「两千零五」 |
-| **多音字纠偏** | 154 条多音字词典 + 拼音→IPA 转换；引擎支持 `<phoneme>` 时自动标注 |
+| **多音字纠偏** | 154 条多音字词典 + 拼音→IPA 转换；引擎支持 `<phoneme>` 时自动标注，判定可跨段落借上下文 |
+| **句尾声调修正** | 引擎读句末标点会给最后一个字套上句末语调，听着像「句尾字声调怪」；默认去掉末尾标点，停顿交给段落换气 |
 | **九种播音风格** | 标准播音 / 男播音员 / 女播音员 / 温柔女声 / 知性女士 / 可爱女童 / 率性御姐 / 清纯少女 / 阳光男生 |
 | **内置神经语音** | 自带 AISHELL-3 神经语音模型（174 个说话人，含 **36 个真男声**），完全离线推理；系统引擎没有男声时自动接管 |
 | **音色性别标注** | 引擎音色名看不出性别时，可以手动标「男声 / 女声」，播音风格就能挑对音色 |
@@ -88,9 +89,9 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| [`tingxiang-v1.10.9.apk`](releases) | ≈ 99 MB | 已签名的正式版 APK，手机上直接点开安装（内置了离线神经语音模型，所以体积比之前大） |
-| `tingxiang-android-source-v1.10.9.zip` | ≈ 1.5 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
-| `tingxiang-harmonyos-source-v1.10.5.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开。**v1.10.6–v1.10.9 只改了安卓版**，这份源码没有变化，仍是 v1.10.5 那一份（见 v1.10.5 的 Release） |
+| [`tingxiang-v1.10.12.apk`](releases) | ≈ 99 MB | 已签名的正式版 APK，手机上直接点开安装（内置了离线神经语音模型，所以体积比之前大） |
+| `tingxiang-android-source-v1.10.12.zip` | ≈ 1.5 MB | Android 版完整源码（Kotlin + Compose），可直接用 Android Studio 打开 |
+| `tingxiang-harmonyos-source-v1.10.5.zip` | ≈ 0.2 MB | HarmonyOS NEXT 版完整源码（ArkTS），用 DevEco Studio 打开。**v1.10.6–v1.10.12 只改了安卓版**，这份源码没有变化，仍是 v1.10.5 那一份（见 v1.10.5 的 Release） |
 
 两个源码包就是本仓库对应目录的完整拷贝，**不依赖本仓库也能独立打开编译**。
 
@@ -105,7 +106,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 
 ### Android / APK 版（推荐给 HarmonyOS 4.x）
 
-1. 到本仓库的 **[Releases](releases)** 页面下载 `tingxiang-v1.10.9.apk`；
+1. 到本仓库的 **[Releases](releases)** 页面下载 `tingxiang-v1.10.12.apk`；
 2. 把 APK 传到手机（微信文件传输助手 / 数据线 / U 盘都行）；
 3. 在「文件管理」里点这个 APK；
 4. 首次安装会提示「未知来源应用」，按提示允许**文件管理**（或你使用的浏览器）安装；
@@ -114,7 +115,7 @@ NEXT 版是给将来升级到纯血鸿蒙时准备的，工程是完整的。
 用 adb 的话（需要先装 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)）：
 
 ```powershell
-.\adb.exe install -r "tingxiang-v1.10.9.apk"
+.\adb.exe install -r "tingxiang-v1.10.12.apk"
 ```
 
 **直接覆盖安装即可升级**，签名密钥没有变，手机上已有的数据和设置都会保留。
@@ -273,7 +274,7 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 │   │   ├── core/store/       书架 / 设置 / 会话持久化
 │   │   ├── service/          前台服务 + MediaSession
 │   │   └── ui/               Compose 界面
-│   └── app/src/test/         275 项单元测试
+│   └── app/src/test/         322 项单元测试
 ├── tools/                    图标源图与生成脚本
 └── docs/                     交付记录与图片
 ```
@@ -286,29 +287,32 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 .\gradlew.bat :app:testDebugUnitTest
 ```
 
-**275 项全部通过**，覆盖：
+**322 项全部通过**，覆盖：
 
 | 测试类 | 数量 | 覆盖内容 |
 |---|---|---|
-| `TextPipelineTest` | 46 | 断句、多音字、数字读法、归一化、标签清理、跳过代码块 |
+| `TextPipelineTest` | 52 | 断句、多音字（含跨段上下文）、数字读法、归一化、标签清理、跳过代码块 |
 | `ReaderAndPresetTest` | 25 | 段落定位、播音风格、音色匹配 |
 | `SessionRestoreTest` | 24 | 播放状态快照编解码、章内断点定位、续播位置、退出时是否在朗读 |
+| `BookProgressTest` | 22 | 已读百分比、章节字数偏移、已读完标记的合并与清除 |
 | `PlaybackWatchdogTest` | 20 | 卡死判定（合成 / 播放 / 调度三条路），慢引擎阈值 |
-| `BookProgressTest` | 18 | 已读百分比与章节字数偏移 |
 | `LyricsTest` | 18 | LRC 解析、候选打分与匹配 |
 | `NeuralSpeakersTest` | 16 | 神经语音说话人选择与性别 |
 | `PlaybackRulesTest` | 16 | 播完怎么办、上一首 / 下一首切到哪（单曲循环规则） |
+| `SsmlProbeTest` | 15 | 引擎 SSML 支持探测的判定（对比式：慢引擎不误判） |
 | `ParserTest` | 14 | 六种格式解析、编码嗅探 |
+| `SearchHistoryTest` | 13 | 曲库「最近搜索」记录的规则（去重、排序、上限、存读） |
+| `SentenceEndTest` | 13 | 句尾优化：去掉送给引擎的末尾句末标点，正文一个字不少 |
+| `ExternalAudioTest` | 8 | 分享进来的音频存进应用目录：文件名安全、只删自己那份副本 |
+| `ActiveSourceRuleTest` | 10 | 「最后活跃的播放来源」的判定、底部播放条该显示谁（冷启动不能误判成听书） |
 | `MusicLibraryTest` | 10 | 分组、排序、搜索、去重合并 |
-| `SsmlProbeTest` | 8 | 引擎 SSML 支持探测的判定 |
-| `TrackCodecTest` | 8 | 曲库持久化编解码 |
+| `TrackCodecTest` | 10 | 曲库持久化编解码、外部音频并入曲库 |
+| `PlaybackEndTest` | 7 | 「是不是已经读到全书末尾」的判定（读完重读不再闪退） |
 | `ShelfOrderingTest` | 7 | 书架排序（在读的书置顶，其余不动） |
 | `WavCacheTest` | 6 | 合成缓存与完整性校验 |
 | `WavProbeTest` | 6 | WAV 时长读取（探测用） |
-| `SearchHistoryTest` | 13 | 曲库「最近搜索」记录的规则（去重、排序、上限、存读） |
-| `ActiveSourceRuleTest` | 10 | 「最后活跃的播放来源」的判定、底部播放条该显示谁（冷启动不能误判成听书） |
-| `WavWriterTest` | 5 | WAV 写入与限幅 |
 | `PlaybackEventLogTest` | 5 | 播放事件日志的环形缓冲与落盘 |
+| `WavWriterTest` | 5 | WAV 写入与限幅 |
 
 ---
 
@@ -334,10 +338,12 @@ keytool -genkeypair -v -keystore my.keystore -alias my -keyalg RSA -keysize 2048
 
 完整的功能演进与修复过程，见 **[docs/交付与版本记录.md](docs/交付与版本记录.md)**。
 
-当前版本 **v1.10.10**（versionCode 38），主要变化：
+当前版本 **v1.10.12**（versionCode 40），主要变化：
 
 | 版本 | 一句话 |
 |---|---|
+| v1.10.12 | 修「分享到听享的音频不会自动进播放列表」：分享过来的文件现在自动入曲库并持久化，队列与曲库一致（不再冲掉原来的队列），标题/歌手/时长从文件里读；一次性授权的文件会复制一份到应用目录，授权过期也照样能播；从曲库移除时顺手删掉副本 |
+| v1.10.11 | 修「已读完的书点播放闪退」：读完再按播放改为从第 1 章重读（并清掉书架的已读完标记），章节越界有空章节都有兜底，还加了崩溃堆栈写进播放日志以便定位；修「每句话结尾那个字声调很怪」：送给引擎的文本去掉末尾句末标点（停顿交给段落停顿）、SSML 探测改成对比式（慢引擎不再被误判成不支持，多音字纠偏因此能真正生效）、多音字判定可以跨段落借上下文 |
 | v1.10.10 | 曲库搜索加「最近搜索」：搜过的词留在搜索框下面，点一下就能再搜一次，不用每次重打；最多留 10 条，跨重启还在 |
 | v1.10.9 | 修「上次听的是音乐，重新打开却还是听书的状态」：v1.10.8 只修了「存」的那一半，底部播放条自己的判定仍把 `preparing` 算成「听书在动」，冷启动还原断点时照样把播放条抢成听书；音乐播放也开始写播放日志，排查不再靠猜 |
 | v1.10.8 | 修「上次听的是音乐，重新打开却变成听书的状态」：冷启动还原听书断点时被误判成「用户在听书」，把存的来源覆盖掉了 |

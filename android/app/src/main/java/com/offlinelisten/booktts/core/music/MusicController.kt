@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
+import com.offlinelisten.booktts.core.player.AudioFocusPolicy
+import com.offlinelisten.booktts.core.player.PlaybackEventLog
 import com.offlinelisten.booktts.core.player.PlayerController
 import com.offlinelisten.booktts.core.store.SettingsStore
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -76,6 +78,15 @@ class MusicController(private val context: Context) {
      * 后者要保留焦点请求，等系统还回来时自动续播。
      */
     private var wantPlaying = false
+
+    /** 失去音频焦点的时刻（用来判断是不是该彻底让位了） */
+    private var focusLostAt = 0L
+
+    /** 已经尝试重新申请焦点几次了 */
+    private var focusReacquireAttempts = 0
+
+    /** 重新申请焦点的定时任务 */
+    private var focusReacquireRunnable: Runnable? = null
 
     /** 未打乱时的原始顺序，关掉随机后用它还原 */
     private var originalQueue: List<AudioItem> = emptyList()
@@ -255,6 +266,10 @@ class MusicController(private val context: Context) {
         pausePlayer()
         abandonAudioFocus()
         focusGranted = false
+        // 用户都主动暂停了，再去抢焦点就是没完没了
+        cancelFocusReacquire()
+        focusLostAt = 0L
+        focusReacquireAttempts = 0
         persistQueue()
         com.offlinelisten.booktts.core.player.PlaybackEventLog.log(
             "音乐",
@@ -704,8 +719,14 @@ class MusicController(private val context: Context) {
      */
     private fun requestAudioFocus(): Int {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // 先把上一次的请求收掉，免得系统那边攒着两个
+            abandonAudioFocus()
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(audioAttributes)
+                // 别人占着声音时排队等着，对方一放手系统就把焦点交回来
+                // （车机退出倒车档后自动续播靠的就是这一步）
+                .setAcceptsDelayedFocusGain(true)
+                .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(focusListener, main)
                 .build()
             focusRequest = req
@@ -800,17 +821,31 @@ class MusicController(private val context: Context) {
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
-                // 彻底失去焦点：不再自动续播
+                // 彻底失去焦点。
+                //
+                // 以前这里是 `wantPlaying = false` 一把清空 —— 连「用户还想听」
+                // 这个意图一起丢了。车机倒车时系统抢焦点，退出倒车档之后
+                // 系统把焦点判给了别的播放器，音乐这边就再也回不来
+                // （用户看到的现象：退出倒车档，音频自动切到别的音乐播放器）。
+                //
+                // 现在保留意图，过一会儿自己再申请一次焦点；
+                // 实在拿不回来才彻底让位，不跟别的应用打焦点战。
                 focusGranted = false
-                wantPlaying = false
+                if (_state.value.playing) wantPlaying = true
+                focusLostAt = System.currentTimeMillis()
+                focusReacquireAttempts = 0
                 pausePlayer()
+                scheduleFocusReacquire()
             }
 
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 // 暂时被抢：保留焦点请求，系统还回来时自动续播
                 focusGranted = false
                 if (_state.value.playing) wantPlaying = true
+                focusLostAt = System.currentTimeMillis()
+                focusReacquireAttempts = 0
                 pausePlayer()
+                scheduleFocusReacquire()
             }
 
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -822,9 +857,57 @@ class MusicController(private val context: Context) {
 
             AudioManager.AUDIOFOCUS_GAIN -> {
                 focusGranted = true
+                cancelFocusReacquire()
+                focusLostAt = 0L
+                focusReacquireAttempts = 0
                 // 焦点到手，如果用户本来就想听，这里直接续播
                 if (wantPlaying) startPlayer()
             }
+        }
+    }
+
+    /**
+     * 失去焦点之后安排一次「重新申请焦点」。
+     *
+     * 系统在焦点回来时不一定给回调（尤其是永久失去焦点之后），
+     * 自己再申请一次最稳：申请时开着延迟增益，
+     * 别的应用一放手，系统就把焦点交回来。
+     */
+    private fun scheduleFocusReacquire() {
+        if (!wantPlaying) return
+        if (!AudioFocusPolicy.canReacquire(focusReacquireAttempts)) return
+        val delay = AudioFocusPolicy.reacquireDelayMs(focusReacquireAttempts)
+        cancelFocusReacquire()
+        val r = Runnable {
+            focusReacquireRunnable = null
+            reacquireFocus()
+        }
+        focusReacquireRunnable = r
+        main.postDelayed(r, delay)
+    }
+
+    private fun cancelFocusReacquire() {
+        focusReacquireRunnable?.let { main.removeCallbacks(it) }
+        focusReacquireRunnable = null
+    }
+
+    /** 主动再申请一次音频焦点；拿不回来就等一会儿再试，实在不行就让位 */
+    private fun reacquireFocus() {
+        if (!wantPlaying) return
+        val elapsed = System.currentTimeMillis() - focusLostAt
+        if (AudioFocusPolicy.shouldGiveUp(elapsed)) {
+            PlaybackEventLog.log("焦点", "重新申请焦点超时，彻底让位给别的应用")
+            focusGranted = false
+            wantPlaying = false
+            pausePlayer()
+            return
+        }
+        focusReacquireAttempts += 1
+        val r = requestAudioFocus()
+        PlaybackEventLog.log("焦点", "第 ${focusReacquireAttempts} 次重新申请音频焦点（result=$r）")
+        // 拿到焦点后系统会回调 AUDIOFOCUS_GAIN，那边负责续播
+        if (r != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            scheduleFocusReacquire()
         }
     }
 

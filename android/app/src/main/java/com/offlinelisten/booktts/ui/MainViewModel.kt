@@ -142,8 +142,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setPitch(v: Float) = controller.setPitch(v)
     fun setPlaybackPitch(v: Boolean) = controller.setPlaybackPitch(v)
     fun setVolume(v: Float) = controller.setVolume(v)
+    fun setBoostMode(v: Int) = controller.setBoostMode(v)
     fun setUseSsml(v: Boolean) = controller.setUseSsml(v)
     fun setUsePhoneme(v: Boolean) = controller.setUsePhoneme(v)
+    fun setStripSentenceEnd(v: Boolean) = controller.setStripSentenceEnd(v)
     fun setSleepTimer(minutes: Int) = controller.setSleepTimer(minutes)
 
     fun clearAudioCache() = controller.clearCache()

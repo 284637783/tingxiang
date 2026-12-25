@@ -38,6 +38,7 @@ import com.offlinelisten.booktts.core.tts.VoicePreset
 import com.offlinelisten.booktts.core.tts.VoicePresets
 import com.offlinelisten.booktts.core.tts.VoiceQuality
 import com.offlinelisten.booktts.core.tts.WavCache
+import com.offlinelisten.booktts.core.tts.WavLevel
 import com.offlinelisten.booktts.service.PlaybackService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -97,6 +98,8 @@ data class PlayerState(
     val volume: Float = 1.0f,
     val useSsml: Boolean = false,
     val usePhoneme: Boolean = false,
+    /** 是否去掉送给引擎的文本末尾的句末标点（修「句尾字声调怪」） */
+    val stripSentenceEnd: Boolean = true,
     val error: String = "",
     val sleepTimerMinutes: Int = 0,
     val ttsReady: Boolean = false,
@@ -115,7 +118,16 @@ data class PlayerState(
      * 不认的话，标签会被当普通文字念出来（`<speak>` → 「speak 小于」），
      * 所以这个值为「不支持」时，应用会自动关掉 SSML 相关功能。
      */
-    val ssmlSupport: SsmlSupport = SsmlSupport.UNKNOWN
+    val ssmlSupport: SsmlSupport = SsmlSupport.UNKNOWN,
+    /**
+     * 是不是被**系统**暂停的（车机倒车、系统媒体面板、耳机按键）。
+     *
+     * 这种暂停和用户自己按暂停不一样：前台服务与媒体会话会**继续留着**，
+     * 好让车机退出倒车档之后还能把播放指令发回给听享。
+     * （以前一暂停就把服务和会话都拆了，车机那边就找不到听享这个媒体应用，
+     * 「恢复上次播放」时自然选了别的播放器。）
+     */
+    val systemPaused: Boolean = false
 )
 
 /**
@@ -144,6 +156,17 @@ class PlayerController(private val context: Context) {
         private const val PREVIEW_TEXT =
             "夜色温柔，窗外的雨声淅淅沥沥。她合上书，轻轻叹了口气，嘴角浮起一丝笑意。"
 
+        /**
+         * 被系统暂停后，播放服务与媒体会话**保留多久**（毫秒）。
+         *
+         * 车机倒车时系统会发暂停指令，退出倒车档后再发播放指令。
+         * 这段时间里服务必须活着，否则车机找不到听享这个媒体应用，
+         * 音频就会自动切到别的播放器。
+         *
+         * 倒车通常不超过一两分钟，留 3 分钟足够富余。
+         */
+        const val SYSTEM_PAUSE_KEEP_ALIVE_MS = 3 * 60 * 1000L
+
         fun get(ctx: Context): PlayerController {
             return instance ?: synchronized(this) {
                 instance ?: PlayerController(ctx.applicationContext).also { instance = it }
@@ -167,7 +190,13 @@ class PlayerController(private val context: Context) {
     private val settings = SettingsStore(appContext)
     private val library = LibraryStore(appContext)
     private val session = SessionStore(appContext)
-    private val cache = WavCache(File(appContext.cacheDir, "wav"))
+    /**
+     * 合成音频的缓存。
+     *
+     * 目录名带**电平处理版本**：版本一改，旧目录里的音频整体作废
+     * （不然升级后还在播老电平的老音频，用户只会觉得「改了也没用」）。
+     */
+    private val cache = WavCache(File(appContext.cacheDir, "wav-v${WavCache.LEVEL_VERSION}"))
 
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> = _state
@@ -279,6 +308,20 @@ class PlayerController(private val context: Context) {
      */
     private var focusSuspended = false
 
+    /**
+     * 失去音频焦点的时刻（毫秒）。
+     *
+     * 用来判断「是不是该彻底让位了」 —— 焦点一直拿不回来的时候，
+     * 与其跟别的应用互相掐来掐去，不如老老实实让出去。
+     */
+    private var focusLostAt = 0L
+
+    /** 已经尝试重新申请焦点几次了 */
+    private var focusReacquireAttempts = 0
+
+    /** 重新申请焦点的定时任务 */
+    private var focusReacquireRunnable: Runnable? = null
+
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         // 焦点回调不一定在主线程，统一回主线程再动状态
         main.post { handleAudioFocusChange(change) }
@@ -353,12 +396,17 @@ class PlayerController(private val context: Context) {
 
     init {
         PlaybackEventLog.init(appContext)
+        cleanOldCacheDirs()
+        tts.boostMode = boostMode()
         tts.onUtteranceDone = { id -> onEngineDone(id) }
         tts.onUtteranceError = { id -> onEngineError(id) }
         // 引擎的 SSML 能力探测出结果了，刷新状态，界面上如实显示
         tts.onSsmlSupportChanged = { support ->
+            // 三种能力是分开探的，回调可能被触发好几次；
+            // 只有结论真的变了才记日志，免得日志里全是同一句话。
+            val changed: Boolean = _state.value.ssmlSupport != support
             _state.value = _state.value.copy(ssmlSupport = support)
-            if (!support.usable && settings.useSsml) {
+            if (changed && !support.usable && settings.useSsml) {
                 PlaybackEventLog.log(
                     "引擎",
                     "当前引擎不支持 SSML，已自动关闭（否则会把 <speak> 念成「speak 小于」）"
@@ -627,6 +675,7 @@ class PlayerController(private val context: Context) {
             volume = settings.volume,
             useSsml = settings.useSsml,
             usePhoneme = settings.usePhoneme,
+            stripSentenceEnd = settings.stripSentenceEnd,
             sleepTimerMinutes = settings.sleepTimerMinutes
         )
         worker.execute {
@@ -659,6 +708,26 @@ class PlayerController(private val context: Context) {
     /** 用户在书还没解析完时就点了播放，解析完成后自动开播 */
     private var autoPlayAfterLoad = false
 
+    /**
+     * 全书读完后再按播放：从第 1 章重新开始。
+     *
+     * 顺带把书架上的「已读完」标记清掉 —— 不然进度条还是满的，
+     * 看起来像没生效。
+     */
+    private fun restartFromFirstChapter() {
+        clearResumePosition()
+        utteranceIndex = 0
+        charDone = 0
+        book?.let { b ->
+            // 书架上的「已读完」标记要一起清掉 —— 不然进度条还是满的，看着像没生效
+            runCatching { library.clearFinished(b.id) }
+        }
+        _state.value = _state.value.copy(playing = true, preparing = false, error = "")
+        if (chapters.isEmpty()) return
+        // 走正常切章流程：后台算正文 → applyChapter → 自动接着播
+        selectChapter(0)
+    }
+
     fun selectChapter(index: Int) {
         if (index < 0 || index >= chapters.size) return
         clearResumePosition()
@@ -680,9 +749,47 @@ class PlayerController(private val context: Context) {
             }
             return
         }
+        // 这本书已经读完了还按播放：按「想再听一遍」处理，从第 1 章重新开始。
+        // 以前这里是直接往状态机里推，结果既没有内容可播，行为还不可预期
+        // （用户看到的就是「点播放闪退」）。
+        val restart: Boolean = chapterReady &&
+            PlaybackEnd.atBookEnd(
+                _state.value.chapterIndex,
+                chapters.size,
+                utteranceIndex,
+                utterances.size
+            )
+        if (restart) {
+            PlaybackEventLog.log("播放", "这本书已经读完，从第 1 章重新开始朗读")
+        }
+        preparePlaybackSession()
+        if (restart) {
+            // 章节正文要重新在后台算，算完 applyChapter 会接着播
+            restartFromFirstChapter()
+            return
+        }
+        PlaybackEventLog.log(
+            "播放",
+            "开始播放《${_state.value.bookTitle}》第 ${_state.value.chapterIndex + 1} 章"
+        )
+        // 记下「正在播」：万一进程被系统回收，服务重建后要靠它接着播
+        persistSession()
+        pump()
+    }
+
+    /**
+     * 起播前的公共准备：音频焦点、唤醒锁、前台服务、看门狗。
+     *
+     * 单独拆出来是因为「读完重读」那条路也要走同一套准备 ——
+     * 少了音频焦点的话，声音会在别的应用出声时被系统悄悄掐掉，
+     * 而状态机还以为自己在播。
+     */
+    private fun preparePlaybackSession() {
         // 避免和音乐同时出声
         com.offlinelisten.booktts.core.music.MusicController.peek()?.pause()
-        _state.value = _state.value.copy(playing = true, error = "")
+        _state.value = _state.value.copy(playing = true, error = "", systemPaused = false)
+        systemPauseReleaseRunnable?.let { main.removeCallbacks(it) }
+        systemPauseReleaseRunnable = null
         // 先拿到音频焦点再出声：没有焦点，别人一来电、一播导航，
         // 系统就会把声音悄悄掐掉，而我们的状态机还以为自己在播。
         requestAudioFocus()
@@ -692,13 +799,6 @@ class PlayerController(private val context: Context) {
         // 每次开播都重新拉起前台服务（哪怕它已经在跑），
         // 同时把看门狗点上 —— 息屏、切后台被系统回收后能有条路自己爬回来。
         startWatchdog()
-        PlaybackEventLog.log(
-            "播放",
-            "开始播放《${_state.value.bookTitle}》第 ${_state.value.chapterIndex + 1} 章"
-        )
-        // 记下「正在播」：万一进程被系统回收，服务重建后要靠它接着播
-        persistSession()
-        pump()
     }
 
     fun pause() {
@@ -709,6 +809,11 @@ class PlayerController(private val context: Context) {
         stopSpeaking()
         resumeOnFocusGain = false
         focusSuspended = false
+        // 取消「重新申请焦点」的定时任务：
+        // 用户都主动暂停了，再去抢焦点就是没完没了。
+        cancelFocusReacquire()
+        focusLostAt = 0L
+        focusReacquireAttempts = 0
         releaseWakeLock()
         abandonAudioFocus()
         PlaybackEventLog.log("播放", "暂停")
@@ -718,6 +823,43 @@ class PlayerController(private val context: Context) {
     fun toggle() {
         if (_state.value.playing) pause() else play()
     }
+
+    /**
+     * 被**系统**暂停（车机倒车、系统媒体面板、耳机按键）。
+     *
+     * 和用户主动暂停的区别：**前台服务与媒体会话先留着**。
+     *
+     * 车机倒车时会给所有播放器发暂停指令，退出倒车档之后再发一次播放指令。
+     * 以前这里直接走普通暂停 —— 服务一停，MediaSession 就被释放了，
+     * 车机那边就再也找不到听享这个媒体应用，
+     * 「恢复上次播放」的时候自然就选中了别的播放器
+     * （用户看到的现象：退出倒车档，音频自动切到别的音乐播放器）。
+     *
+     * 所以这里只把声音停掉，服务和会话继续留着，等系统把播放指令发回来。
+     * 留太久也没意义 —— 超过 [SYSTEM_PAUSE_KEEP_ALIVE_MS] 就正常收摊。
+     */
+    fun pauseForSystem() {
+        if (!_state.value.playing) return
+        _state.value = _state.value.copy(systemPaused = true)
+        PlaybackEventLog.log("播放", "被系统暂停（车机 / 媒体面板），保留播放服务与会话")
+        pause()
+        scheduleSystemPauseRelease()
+    }
+
+    private fun scheduleSystemPauseRelease() {
+        systemPauseReleaseRunnable?.let { main.removeCallbacks(it) }
+        val r = Runnable {
+            systemPauseReleaseRunnable = null
+            if (_state.value.systemPaused) {
+                _state.value = _state.value.copy(systemPaused = false)
+                PlaybackEventLog.log("播放", "系统暂停保留超时，正常收起播放服务")
+            }
+        }
+        systemPauseReleaseRunnable = r
+        main.postDelayed(r, SYSTEM_PAUSE_KEEP_ALIVE_MS)
+    }
+
+    private var systemPauseReleaseRunnable: Runnable? = null
 
     fun nextChapter() {
         val next = _state.value.chapterIndex + 1
@@ -1085,9 +1227,16 @@ class PlayerController(private val context: Context) {
         sb.appendLine("变速方式：${if (diag.playbackSpeed) "播放层" else "引擎"}")
         sb.appendLine("变调方式：${if (diag.playbackPitch) "播放层" else "引擎"}")
         sb.appendLine("已开启 SSML：${settings.useSsml}")
-        sb.appendLine("引擎 SSML 支持：${tts.ssmlSupport.label()}")
+        sb.appendLine("已开启多音字纠偏：${settings.usePhoneme}")
+        sb.appendLine("已开启句尾优化：${settings.stripSentenceEnd}")
+        sb.appendLine("引擎 SSML 支持（<speak>）：${tts.ssmlSupport.label()}")
+        sb.appendLine("引擎音素支持（<phoneme>）：${tts.phonemeSupport.label()}")
+        sb.appendLine("引擎附加标签（<voice gender>/<break>）：${tts.ssmlExtrasSupport.label()}")
         if (settings.useSsml && !tts.ssmlSupport.usable) {
             sb.appendLine("→ 引擎不认 SSML 标签，实际已按纯文本朗读（开着会被念出「speak 小于」）")
+        }
+        if (settings.usePhoneme && !tts.phonemeSupport.usable) {
+            sb.appendLine("→ 引擎不认 <phoneme> 标签，多音字纠偏实际未生效（读音由引擎自己决定）")
         }
         sb.appendLine()
         sb.appendLine("----- 中文音色清单 -----")
@@ -1331,19 +1480,86 @@ class PlayerController(private val context: Context) {
         _state.value = _state.value.copy(volume = settings.volume)
     }
 
+    /** 删掉旧版本留下的缓存目录（电平处理升级后，旧音频整体作废） */
+    private fun cleanOldCacheDirs() {
+        try {
+            val current = "wav-v${WavCache.LEVEL_VERSION}"
+            appContext.cacheDir.listFiles()?.forEach { f ->
+                if (!f.isDirectory) return@forEach
+                val name = f.name
+                // "wav" 是更早版本的目录名，"wav-vN" 是带版本号的
+                val isOld = name == "wav" || (name.startsWith("wav-v") && name != current)
+                if (isOld) f.deleteRecursively()
+            }
+        } catch (e: Throwable) {
+            // 删不掉就算了，最多占点空间
+        }
+    }
+
+    /**
+     * 开关「音量增强」（合成音频的电平归一化）。
+     *
+     * 打开时每一段新合成的音频都会被拉到人声播报的常规响度，
+     * 和别的音乐播放器在同一系统音量下对得上。
+     *
+     * 档位会进缓存键，所以改了档位之后**新合成的段落**才带新电平；
+     * 已经缓存好的旧音频不会重新处理（缓存键变了会自动重新合成）。
+     */
+    fun setBoostMode(mode: Int) {
+        settings.boostMode = mode
+        tts.boostMode = boostMode()
+    }
+
+    /** 设置里的电平档位 -> 引擎用的档位 */
+    private fun boostMode(): WavLevel.Mode = when (settings.boostMode) {
+        0 -> WavLevel.Mode.OFF
+        2 -> WavLevel.Mode.STRONG
+        else -> WavLevel.Mode.NORMAL
+    }
+
+    /**
+     * 缓存键里的电平标记。
+     *
+     * 电平档位一变，合成出来的文件就不一样，缓存必须分开 ——
+     * 否则改了设置还在播老电平的老音频，用户只会觉得「设置没用」。
+     */
+    private fun levelTag(): String {
+        val mode = boostMode()
+        return "L${WavCache.LEVEL_VERSION}-${mode.id}"
+    }
+
     fun setUseSsml(value: Boolean) {
         if (value) {
             // 打开之前先探一下这个引擎到底认不认 SSML。
             // 不认的话应用会自己关掉（标签会被念成「speak 小于」）。
-            tts.probeSsmlSupport()
+            tts.wantSsmlExtras = true
+            tts.probeSsmlSupport(true)
+        } else {
+            tts.wantSsmlExtras = false
         }
         settings.useSsml = value
         _state.value = _state.value.copy(useSsml = value)
     }
 
     fun setUsePhoneme(value: Boolean) {
+        if (value) {
+            // 多音字纠偏靠 <phoneme> 标签，引擎认不认得先探一次。
+            // 探测是异步的，结果出来后会刷新界面。
+            tts.probeSsmlSupport()
+        }
         settings.usePhoneme = value
         _state.value = _state.value.copy(usePhoneme = value)
+    }
+
+    /**
+     * 开关「句尾优化」：去掉送给引擎的文本末尾的句末标点。
+     *
+     * 引擎读到句末标点会给最后一个字套上句末语调，汉字的声调轮廓被改动，
+     * 听着就是「每句话结尾那个字声调很怪」。去掉之后由段落停顿补上换气。
+     */
+    fun setStripSentenceEnd(value: Boolean) {
+        settings.stripSentenceEnd = value
+        _state.value = _state.value.copy(stripSentenceEnd = value)
     }
 
     fun setSleepTimer(minutes: Int) {
@@ -1373,7 +1589,16 @@ class PlayerController(private val context: Context) {
      * @param startChar 本章已读字数（> 0 时从章内断点接着读，0 表示从头读）
      */
     private fun loadChapter(index: Int, startChar: Int = 0) {
-        val ch = chapters.getOrNull(index) ?: return
+        val ch = chapters.getOrNull(index)
+        if (ch == null) {
+            // 断点指向的章不存在了（书重新导入过、章节数变了、断点数据过期…）。
+            // 以前这里是直接 return：这一章永远算不出来，整本书就卡在「正在合成语音…」。
+            if (chapters.isEmpty()) return
+            val fallback = chapters.size - 1
+            PlaybackEventLog.log("章节", "第 ${index + 1} 章不存在，改读第 ${fallback + 1} 章")
+            loadChapter(fallback, 0)
+            return
+        }
         // 换章了，上一章的合成任务作废。
         //
         // 这里**必须连引擎队列一起清掉**：引擎的合成任务是排队执行的，
@@ -1394,7 +1619,12 @@ class PlayerController(private val context: Context) {
                 val rawParagraphs: List<String> = splitParagraphs(ch.content)
                 val body = mutableListOf<Utterance>()
                 for ((p, para) in rawParagraphs.withIndex()) {
-                    for (u in TextPipeline.prepare(para, textSettings)) {
+                    // 多音字判定要能跨过段落边界：
+                    // 中文电子书常常一句一段，「银」在上一段末尾、「行」在下一段开头，
+                    // 两个字合起来才是「银行」。只看本段的话段尾那个字永远等不到后文。
+                    val before: String = if (p > 0) rawParagraphs[p - 1] else ""
+                    val after: String = if (p < rawParagraphs.size - 1) rawParagraphs[p + 1] else ""
+                    for (u in TextPipeline.prepare(para, textSettings, before, after)) {
                         body.add(u.copy(paragraphIndex = p))
                     }
                 }
@@ -1431,6 +1661,11 @@ class PlayerController(private val context: Context) {
         clearResumePosition()
         paragraphs = rawParagraphs
         utterances = list
+        if (list.isEmpty()) {
+            // 这一章没有可朗读的正文（纯图片页、空章节、解析失败…）。
+            // 记一笔，免得用户看到「点了没反应」却查不出原因。
+            PlaybackEventLog.log("章节", "第 ${index + 1} 章没有可朗读的正文")
+        }
         charTotal = list.sumOf { it.text.length }
         // 有断点就接着断点读；没有就从章首开始
         val point = if (startChar > 0) {
@@ -1542,21 +1777,30 @@ class PlayerController(private val context: Context) {
         // `<speak>` 念成「speak 小于」，`</speak>` 念成「speak 大于」。
         // 所以这里**以引擎的实际能力为准**，而不是以用户的开关为准：
         // 用户开着 SSML 但引擎不支持，就当没开，宁可少个功能也不让引擎念标签。
+        //
+        // 三个能力是分开探的：
+        //   ssmlSupport      → <speak>
+        //   phonemeSupport   → <phoneme>（多音字纠偏靠它）
+        //   ssmlExtrasSupport → <voice gender> / <break>（换男声、插停顿）
+        // 有的引擎认 <phoneme> 却不认 <voice gender>，所以不能一锅端。
         val ssmlOk = tts.ssmlSupport.usable
+        val phonemeOk = tts.phonemeSupport.usable
+        val extrasOk = tts.ssmlExtrasSupport.usable
         val wantSsml = s.useSsml && ssmlOk
-        val wantPhoneme = s.usePhoneme && ssmlOk
+        val wantPhoneme = s.usePhoneme && phonemeOk
         return VoiceProfile(
             speed = s.speed,
             volume = s.volume,
             pitch = s.pitch,
-            useBreaks = wantSsml,
+            useBreaks = wantSsml && extrasOk,
             titleRate = titleRate,
             dialoguePitch = 0.03f,
             usePhoneme = wantPhoneme,
             useSsml = wantSsml,
-            // 向引擎请求对应性别的音色（只在开启 SSML 时生效）。
+            stripSentenceEnd = s.stripSentenceEnd,
+            // 向引擎请求对应性别的音色（只在开启 SSML 且引擎认这个标签时生效）。
             // 认 <voice gender> 的引擎能直接给出真正的男声。
-            voiceGender = if (wantSsml) {
+            voiceGender = if (wantSsml && extrasOk) {
                 when (preset.gender) {
                     VoiceGender.MALE -> "male"
                     VoiceGender.FEMALE -> "female"
@@ -1600,6 +1844,29 @@ class PlayerController(private val context: Context) {
     @Volatile
     private var playbackPitchSupported = settings.playbackPitch
 
+    /**
+     * 是不是已经给播放器设过**非 1.0** 的播放参数。
+     *
+     * MediaPlayer 一旦设过 playbackParams，就会启用平台的**时间拉伸**处理链
+     * （变速/变调走的是 Sonic 那套）。这条链路上电平会掉一截，
+     * 在车机蓝牙上尤其明显 —— 听享比别的播放器小很多。
+     *
+     * 所以默认参数（速度 1.0、音调 1.0）时**一个参数都不设**，
+     * 让音频走平台原生的播放路径。
+     *
+     * 设过一次之后不能就这么不管了：用户把语速从 1.2 调回 1.0 时，
+     * 得显式再设一次 1.0，否则播放器还停在 1.2 上。
+     */
+    @Volatile
+    private var playbackParamsApplied = false
+
+    /** 播放参数「等于 1.0」的判定容差 */
+    private val neutralEpsilon = 0.005f
+
+    /** 这个倍率是不是「基本等于 1.0」 */
+    private fun isNeutralRate(v: Float): Boolean =
+        kotlin.math.abs(v - 1.0f) <= neutralEpsilon
+
     /** 标题的减速比例（标题比正文稍慢） */
     private val titleRate = 0.94f
 
@@ -1612,7 +1879,15 @@ class PlayerController(private val context: Context) {
         // 改任何一个都不用重新合成，立刻就能听到。
         val engineRate = if (playbackSpeedSupported) 1.0f else adjust.speed
         val enginePitch = if (playbackPitchSupported) 1.0f else adjust.pitch
-        val key = cache.keyOf(text, tts.voiceId, engineRate, enginePitch, prof.usePhoneme, prof.useSsml)
+        val key = cache.keyOf(
+            text,
+            tts.voiceId,
+            engineRate,
+            enginePitch,
+            prof.usePhoneme,
+            prof.useSsml,
+            levelTag()
+        )
         return SpeechPlan(text, engineRate, enginePitch, key, cache.fileFor(key))
     }
 
@@ -1701,6 +1976,10 @@ class PlayerController(private val context: Context) {
     }
 
     private fun fallbackSpeak(text: String, rate: Float, pitch: Float) {
+        // 引擎直读这条路，音频是**引擎自己播**的：
+        // 用什么音量通道、电平多高，都由引擎决定，应用改不了（只能靠引擎属性提示）。
+        // 记一条日志，排障时能一眼看出「这段根本没走文件播放」。
+        PlaybackEventLog.log("播放", "引擎直读（合成到文件失败）：这段的电平由引擎决定，应用无法调整")
         // speak() 用的是 QUEUE_FLUSH，会把引擎队列里预合成的任务一起冲掉。
         // 这些任务不会再回调，所以记录必须清掉，否则下次会以为「还在合成」而干等。
         synthJobs.clear()
@@ -1728,13 +2007,21 @@ class PlayerController(private val context: Context) {
             mp.reset()
             // 音频属性：
             // - USAGE_MEDIA：走媒体通道，车机蓝牙能接管
-            // - CONTENT_TYPE_SPEECH：这是「说话」不是「音乐」。
-            //   系统对语音类内容的打断处理更温和（导航播报、来电时更倾向于压低而不是掐断）。
+            // - CONTENT_TYPE_MUSIC：**和别的音乐播放器完全一样**。
+            //
+            //   这里以前用的是 CONTENT_TYPE_SPEECH（理由是「这是说话不是音乐」，
+            //   导航播报、来电时更倾向于压低而不是掐断）。但代价太大：
+            //   语音类内容在车机上走的是另一套路由与增益，
+            //   同一个系统音量下，听享的声音明显比别的播放器小一大截
+            //   （用户反馈：车机蓝牙上听享「音量比别的音乐播放器小很多」）。
+            //
+            //   用户就是拿它当播放器用的，那就按播放器的规矩走 ——
+            //   打断策略由下面的音频焦点逻辑接管，不靠 content type 兜着。
             try {
                 mp.setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
             } catch (e: Throwable) {
@@ -1817,6 +2104,17 @@ class PlayerController(private val context: Context) {
         val params = PlaybackParams()
         val wantSpeed = playbackSpeedFor(u)
         val wantPitch = playbackPitchFor(u)
+        val speedNeeded = !isNeutralRate(wantSpeed)
+        val pitchNeeded = !isNeutralRate(wantPitch)
+        if (!speedNeeded && !pitchNeeded && !playbackParamsApplied) {
+            // 速度、音调都是 1.0，而且从来没有设过参数 ——
+            // **什么都不设**，让音频走平台原生的播放路径。
+            //
+            // 以前这里是无论如何都要 `mp.playbackParams = params` 一把，
+            // 结果每一句都被塞进时间拉伸（变速/变调）处理链，
+            // 电平跟着掉一截 —— 表现就是「车机蓝牙上听享比别的播放器小很多」。
+            return
+        }
         if (playbackSpeedSupported) {
             try {
                 params.setSpeed(wantSpeed)
@@ -1833,6 +2131,7 @@ class PlayerController(private val context: Context) {
         }
         try {
             mp.playbackParams = params
+            playbackParamsApplied = speedNeeded || pitchNeeded
         } catch (e: Throwable) {
             playbackSpeedSupported = false
             playbackPitchSupported = false
@@ -1863,6 +2162,12 @@ class PlayerController(private val context: Context) {
     /** 当前这条应该用多少倍速播放（标题稍慢一点） */
     private fun playbackSpeedFor(u: Utterance?): Float {
         val base = _state.value.speed.coerceIn(0.25f, 4.0f)
+        // 用户没动过语速（1.0）时不做「标题稍慢」的微调。
+        //
+        // 那点微调看着不起眼，但会让播放参数偏离 1.0，播放器被迫走时间拉伸通道，
+        // 电平会跟着掉一截 —— 车机蓝牙上尤其明显。
+        // 播放层不支持变速时，引擎那边（[SsmlBuilder.adjust]）照样会做这个微调。
+        if (isNeutralRate(base)) return 1.0f
         return if (u != null && u.kind == UtteranceKind.TITLE) base * titleRate else base
     }
 
@@ -1871,9 +2176,13 @@ class PlayerController(private val context: Context) {
      *
      * 标题略低、对话略亮 —— 与 [SsmlBuilder.adjust] 的规则保持一致，
      * 只是把这份计算从「合成时」搬到了「播放时」。
+     *
+     * 和语速一样：用户没动过音调（1.0）时不去做这些微调，
+     * 否则每一句都会偏离 1.0，播放器就一直在时间拉伸通道里跑，电平打折。
      */
     private fun playbackPitchFor(u: Utterance?): Float {
         val base = _state.value.pitch.coerceIn(0.5f, 2.0f)
+        if (isNeutralRate(base)) return 1.0f
         val factor = when {
             u == null -> 1.0f
             u.kind == UtteranceKind.TITLE -> 0.98f
@@ -2369,22 +2678,35 @@ class PlayerController(private val context: Context) {
     private fun requestAudioFocus(): Boolean {
         val am = audioManager ?: return true
         return try {
+            // 音频属性要和播放时用的完全一致（CONTENT_TYPE_MUSIC），
+            // 不然焦点申请走的是另一套路由，车机上的音量对不上。
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build()
+            // 先把上一次的请求收掉，免得系统那边攒着两个请求
+            abandonAudioFocus()
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
-                // 不要「延迟给焦点」：延迟期间是完全没有声音的
-                .setAcceptsDelayedFocusGain(false)
+                // **接受延迟给焦点**：别的应用占着声音时，我们排队等着，
+                // 对方一放手，系统就把焦点交给我们（自动回调 GAIN）。
+                //
+                // 这正是「退出倒车档后自动接着播」要靠的那一步 ——
+                // 以前这里写的是 false，焦点被占住就直接申请失败，
+                // 退出倒车档之后系统把焦点判给了别的播放器，听享再也回不来。
+                .setAcceptsDelayedFocusGain(true)
                 // 只要压低音量（duck）就继续播，不要整段停掉
                 .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(focusListener, main)
                 .build()
             focusRequest = req
             val r = am.requestAudioFocus(req)
-            if (r != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                PlaybackEventLog.log("焦点", "申请音频焦点被拒（result=$r），仍然继续播放")
+            when (r) {
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> Unit
+                AudioManager.AUDIOFOCUS_REQUEST_DELAYED ->
+                    PlaybackEventLog.log("焦点", "音频焦点被占用，已排队等待（对方放手就自动接回来）")
+                else ->
+                    PlaybackEventLog.log("焦点", "申请音频焦点被拒（result=$r），仍然继续播放")
             }
             r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         } catch (e: Throwable) {
@@ -2406,44 +2728,126 @@ class PlayerController(private val context: Context) {
     /**
      * 音频焦点变化。
      *
-     * - LOSS（永久）：别的应用要长时间占着声音 —— 真的停。
-     * - LOSS_TRANSIENT（临时）：来电、导航播报 —— 声音先让出来，
-     *   但**保持「正在播放」这个状态**，焦点回来接着走。
-     * - CAN_DUCK：只是要压低音量，系统自己会处理。
-     * - GAIN：焦点回来了 —— 如果之前是临时丢的，自动续上。
+     * 策略全部写在 [AudioFocusPolicy] 里（纯逻辑，能写单元测试）。
+     * 这里只负责把动作落到播放器上。
+     *
+     * 关键改动：**失去焦点不再等于「永久停止」**。
+     *
+     * 以前收到「永久失去焦点」就直接 `pause()` —— 那一把把「用户还想听」
+     * 这个意图和焦点请求一起丢了。车机倒车时系统抢焦点，退出倒车档后
+     * 系统把焦点判给了别的播放器，听享既没意图也没请求，就再也回不来了
+     * （用户看到的现象：退出倒车档，音频自动切到别的音乐播放器）。
+     *
+     * 现在改成：失去焦点只挂起，保留意图；过一会儿主动再申请一次
+     * （带延迟增益，别人放手就自动接回来）；实在拿不回来才彻底让位。
      */
     private fun handleAudioFocusChange(change: Int) {
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                PlaybackEventLog.log("焦点", "永久失去音频焦点，停止播放")
-                resumeOnFocusGain = false
-                pause()
+        val action = AudioFocusPolicy.onFocusChange(
+            change = focusChangeType(change),
+            playing = _state.value.playing,
+            engineSpeaking = pendingSpeakId != null
+        )
+        when (action) {
+            AudioFocusPolicy.Action.IGNORE -> {
+                PlaybackEventLog.log("焦点", "焦点变化（$change）不处理")
             }
 
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                if (!_state.value.playing) return
-                if (pendingSpeakId != null) {
-                    // 引擎正在**直接朗读**这一句 —— 这时候打断它等于把话说到一半掐掉。
-                    // 而且系统 TTS 引擎自己也会去申请焦点，别把自己绕进去。
-                    PlaybackEventLog.log("焦点", "临时失去音频焦点，但引擎正在直接朗读，不打断")
-                    return
-                }
-                PlaybackEventLog.log("焦点", "临时失去音频焦点（来电 / 导航播报），等待焦点回来")
-                resumeOnFocusGain = true
-                suspendForFocus()
-            }
-
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+            AudioFocusPolicy.Action.DUCK -> {
                 PlaybackEventLog.log("焦点", "被要求压低音量（临时），继续播放")
             }
 
-            AudioManager.AUDIOFOCUS_GAIN -> {
+            AudioFocusPolicy.Action.SUSPEND -> {
+                // 保留「用户想听」的意图：声音让出来，但焦点回来自己接着播
+                resumeOnFocusGain = true
+                focusLostAt = System.currentTimeMillis()
+                focusReacquireAttempts = 0
+                PlaybackEventLog.log("焦点", "失去音频焦点（$change），挂起等待焦点回来")
+                suspendForFocus()
+                scheduleFocusReacquire()
+            }
+
+            AudioFocusPolicy.Action.RESUME -> {
+                cancelFocusReacquire()
+                focusLostAt = 0L
+                focusReacquireAttempts = 0
                 if (resumeOnFocusGain) {
                     resumeOnFocusGain = false
                     PlaybackEventLog.log("焦点", "音频焦点回来，自动续播")
                     resumeAfterFocus()
                 }
             }
+
+            AudioFocusPolicy.Action.RELEASE -> {
+                PlaybackEventLog.log("焦点", "按策略彻底让位给别的应用")
+                pause()
+            }
+        }
+    }
+
+    /** 把平台的焦点常量映射成 [AudioFocusPolicy] 里的常量 */
+    private fun focusChangeType(change: Int): Int = when (change) {
+        AudioManager.AUDIOFOCUS_LOSS -> AudioFocusPolicy.LOSS
+        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> AudioFocusPolicy.LOSS_TRANSIENT
+        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> AudioFocusPolicy.LOSS_TRANSIENT_CAN_DUCK
+        AudioManager.AUDIOFOCUS_GAIN -> AudioFocusPolicy.GAIN
+        else -> change
+    }
+
+    /**
+     * 失去焦点之后，安排一次「重新申请焦点」。
+     *
+     * 系统在焦点回来时**不一定**会给回调（尤其是永久失去焦点之后），
+     * 所以自己再申请一次：申请时开了延迟增益，
+     * 别的应用一放手，系统就会把焦点交给我们并回调 GAIN。
+     */
+    private fun scheduleFocusReacquire() {
+        if (!_state.value.playing) return
+        if (!AudioFocusPolicy.canReacquire(focusReacquireAttempts)) return
+        val delay = AudioFocusPolicy.reacquireDelayMs(focusReacquireAttempts)
+        cancelFocusReacquire()
+        val r = Runnable {
+            focusReacquireRunnable = null
+            reacquireFocus()
+        }
+        focusReacquireRunnable = r
+        main.postDelayed(r, delay)
+    }
+
+    private fun cancelFocusReacquire() {
+        focusReacquireRunnable?.let { main.removeCallbacks(it) }
+        focusReacquireRunnable = null
+    }
+
+    /**
+     * 主动再申请一次音频焦点。
+     *
+     * 拿回来了就等系统的 GAIN 回调续播；拿不回来就再等一会儿试一次。
+     * 试了几次还拿不回来（或者等太久了），就彻底让位 ——
+     * 不跟别的应用打焦点战，否则两个播放器会互相掐，声音一顿一顿。
+     */
+    private fun reacquireFocus() {
+        if (!_state.value.playing) return
+        val elapsed = System.currentTimeMillis() - focusLostAt
+        if (AudioFocusPolicy.shouldGiveUp(elapsed)) {
+            PlaybackEventLog.log("焦点", "重新申请焦点超时（${elapsed}ms），彻底让位给别的应用")
+            pause()
+            return
+        }
+        focusReacquireAttempts += 1
+        val granted = requestAudioFocus()
+        PlaybackEventLog.log(
+            "焦点",
+            "第 ${focusReacquireAttempts} 次重新申请音频焦点（granted=$granted）"
+        )
+        if (granted) {
+            // 系统通常也会回调 GAIN，那边会续播；
+            // 万一回调没来（某些 ROM 会漏），这里自己兜一下。
+            if (resumeOnFocusGain) {
+                resumeOnFocusGain = false
+                resumeAfterFocus()
+            }
+        } else {
+            scheduleFocusReacquire()
         }
     }
 

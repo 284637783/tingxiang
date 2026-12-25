@@ -2,8 +2,11 @@
   Package deliverables.
 
   Produces (in the workspace root):
-    offlinelisten-v1.10.10.apk        the signed release APK
+    offlinelisten-v<version>.apk              the signed release APK
     Mate70OfflineListen-Android-source.zip   the Android source code
+
+  The version is read from app/build.gradle.kts so the file name can never
+  drift away from what was actually built.
 
   NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads .ps1 as ANSI
   when there is no UTF-8 BOM, which corrupts non-ASCII literals.
@@ -16,7 +19,19 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $apkSrc = Join-Path $root 'app\build\outputs\apk\release\app-release.apk'
-$apkOut = Join-Path $OutDir 'offlinelisten-v1.10.10.apk'
+
+# versionName comes straight from the build script -- no hardcoded copy to forget
+$version = '0.0.0'
+$gradleFile = Join-Path $root 'app\build.gradle.kts'
+if (Test-Path $gradleFile) {
+    $hit = Select-String -LiteralPath $gradleFile -Pattern 'versionName\s*=\s*"([^"]+)"' |
+        Select-Object -First 1
+    if ($hit -and $hit.Matches.Count -gt 0) {
+        $version = $hit.Matches[0].Groups[1].Value
+    }
+}
+
+$apkOut = Join-Path $OutDir ("offlinelisten-v$version.apk")
 $zipOut = Join-Path $OutDir 'Mate70OfflineListen-Android-source.zip'
 
 if (-not (Test-Path $apkSrc)) {

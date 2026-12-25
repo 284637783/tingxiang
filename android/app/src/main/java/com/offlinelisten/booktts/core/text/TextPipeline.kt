@@ -15,21 +15,36 @@ package com.offlinelisten.booktts.core.text
  */
 object TextPipeline {
 
-    /** 只做文本层面的处理（归一化 + 数字 + 多音字） */
-    fun prepareText(raw: String, settings: TextSettings): String {
+    /**
+     * 只做文本层面的处理（归一化 + 数字 + 多音字）
+     *
+     * @param contextBefore 紧挨在这段之前的原文（多音字跨段判定用）
+     * @param contextAfter 紧挨在这段之后的原文（多音字跨段判定用）
+     */
+    fun prepareText(
+        raw: String,
+        settings: TextSettings,
+        contextBefore: String = "",
+        contextAfter: String = ""
+    ): String {
         var text: String = Normalizer.normalizeText(raw, settings)
         if (settings.expandNumbers) {
             text = NumberReader.expandNumbers(text)
         }
         if (settings.correctPolyphone) {
-            text = Polyphone.annotatePolyphones(text)
+            text = Polyphone.annotatePolyphones(text, contextBefore, contextAfter)
         }
         return text
     }
 
     /** 处理整章正文 */
-    fun prepare(raw: String, settings: TextSettings): List<Utterance> {
-        val prepared: String = prepareText(raw, settings)
+    fun prepare(
+        raw: String,
+        settings: TextSettings,
+        contextBefore: String = "",
+        contextAfter: String = ""
+    ): List<Utterance> {
+        val prepared: String = prepareText(raw, settings, contextBefore, contextAfter)
         return Segmenter.segmentText(prepared, settings)
     }
 

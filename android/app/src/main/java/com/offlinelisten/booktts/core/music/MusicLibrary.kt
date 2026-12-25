@@ -106,7 +106,32 @@ object MusicLibrary {
         val fresh = incoming.filter { it.uriString.isNotBlank() && seen.add(it.uriString) }
         return if (fresh.isEmpty()) existing else existing + fresh
     }
+
+    /**
+     * 把一首外部音频（分享进来的、文件选择器选中的）并进曲库。
+     *
+     * 曲库里已经有一首指向同一个 Uri，就**直接用曲库里那首**：
+     * 保留它已经填好的标题、歌手、时长，不因为又分享了一次就改回去。
+     * 没有就追加到末尾。
+     *
+     * @return 并进去之后的曲库，以及这首在曲库里的下标
+     */
+    fun mergeExternal(library: List<AudioItem>, item: AudioItem): MergeResult {
+        val existing = library.indexOfFirst { it.uriString == item.uriString }
+        if (existing >= 0) {
+            return MergeResult(library, existing)
+        }
+        return MergeResult(library + item, library.size)
+    }
 }
+
+/**
+ * 曲库合并的结果：并进去之后的曲库，以及这一首在曲库里的下标。
+ */
+data class MergeResult(
+    val library: List<AudioItem>,
+    val index: Int
+)
 
 /**
  * 用户自建歌单的持久化。

@@ -130,7 +130,27 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                     settings.volume = it
                     vm.setVolume(it)
                 }
+                Text(
+                    "这个音量是系统音量之外再乘一层：100% 表示不额外衰减。" +
+                        "如果这里被调低了，听享就会比别的播放器更小声。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "音量增强",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "语音引擎的音量本来就比音乐小，同一个手机音量下听享会比别的" +
+                        "音乐播放器小声一截。下面选一档，把语音拉到该有的响度。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Spacer(Modifier.height(6.dp))
+                BoostPicker(settings.boostMode) { vm.setBoostMode(it) }
+                Spacer(Modifier.height(8.dp))
                 SwitchRow(
                     "播放层变调",
                     "由系统音频层做变调（与语音引擎无关，改音调立刻生效）。" +
@@ -153,6 +173,17 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                 ) {
                     settings.usePhoneme = it
                     vm.setUsePhoneme(it)
+                }
+                SwitchRow(
+                    "句尾优化",
+                    "去掉送给引擎的文本末尾的句末标点。" +
+                        "引擎读到句末标点会给最后一个字套上句末语调，汉字的声调轮廓被改动，" +
+                        "听着就是「每句话结尾那个字声调很怪」；去掉后由段落停顿补上换气。" +
+                        "关掉的话句末会拖一点腔，但语气更饱满。",
+                    settings.stripSentenceEnd
+                ) {
+                    settings.stripSentenceEnd = it
+                    vm.setStripSentenceEnd(it)
                 }
                 SwitchRow(
                     "使用 SSML 标签",
@@ -532,6 +563,42 @@ private fun PresetPicker(vm: MainViewModel, currentId: String) {
                     }
                 }
                 if (row.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoostPicker(current: Int, onChange: (Int) -> Unit) {
+    val modes = listOf(
+        Triple(0, "关闭", "保持引擎原始电平"),
+        Triple(1, "标准", "拉到与一般音乐相当的响度"),
+        Triple(2, "增强", "比一般音乐还响一些")
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        modes.forEach { (id, name, desc) ->
+            val selected = id == current
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onChange(id) },
+                colors = androidx.compose.material3.CardDefaults.cardColors(
+                    containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surface
+                )
+            ) {
+                Column(Modifier.padding(10.dp)) {
+                    Text(
+                        name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                    )
+                    Text(
+                        desc,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }

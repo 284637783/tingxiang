@@ -12,6 +12,7 @@ import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
+import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media.session.MediaButtonReceiver
 import com.offlinelisten.booktts.MainActivity
 import com.offlinelisten.booktts.R
@@ -53,7 +54,11 @@ class PlaybackService : Service() {
                 }
 
                 override fun onPause() {
-                    c.pause()
+                    // 车机倒车、系统媒体面板、耳机按键发来的暂停都走这里。
+                    // 这不是用户主动按暂停 —— 服务和媒体会话要先留着，
+                    // 否则系统退出倒车档之后找不到听享这个媒体应用，
+                    // 音频会自动切到别的播放器。
+                    c.pauseForSystem()
                 }
 
                 override fun onStop() {
@@ -154,7 +159,7 @@ class PlaybackService : Service() {
     }
 
     private fun updateNotification(state: PlayerState) {
-        if (!state.playing && !state.preparing) {
+        if (!state.playing && !state.preparing && !state.systemPaused) {
             stopForegroundCompat()
             stopSelf()
             return
@@ -173,7 +178,8 @@ class PlaybackService : Service() {
                             PlaybackStateCompat.ACTION_PAUSE or
                             PlaybackStateCompat.ACTION_PLAY_PAUSE or
                             PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+                            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                            PlaybackStateCompat.ACTION_STOP
                     )
                     .setState(
                         if (state.playing) PlaybackStateCompat.STATE_PLAYING
@@ -233,6 +239,16 @@ class PlaybackService : Service() {
         if (state.charTotal > 0) {
             builder.setProgress(state.charTotal, state.charDone.coerceIn(0, state.charTotal), false)
         }
+        // 用 MediaStyle 把通知和媒体会话绑在一起。
+        //
+        // 这一步看着不起眼，但车机的「恢复上次播放」是**按媒体会话**找人的：
+        // 通知不是 MediaStyle 的话，系统媒体面板里根本没有听享这一项，
+        // 车机退出倒车档后自然就选了别的播放器。
+        builder.setStyle(
+            MediaStyle()
+                .setMediaSession(mediaSession?.sessionToken)
+                .setShowActionsInCompactView(0, 1, 2)
+        )
         return builder.build()
     }
 

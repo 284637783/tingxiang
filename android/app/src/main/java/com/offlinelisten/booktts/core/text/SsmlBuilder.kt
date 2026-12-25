@@ -33,6 +33,14 @@ data class VoiceProfile(
     /** 是否输出 SSML（<speak>/<break>/<prosody>） */
     val useSsml: Boolean = false,
     /**
+     * 是否去掉送给引擎的文本末尾的句末标点。
+     *
+     * 引擎读到句末标点会给最后一个字套上句末语调，汉字的声调轮廓被改动，
+     * 听着就是「每句话结尾那个字声调很怪」。
+     * 去掉之后由播放层的段落停顿补上该有的换气。
+     */
+    val stripSentenceEnd: Boolean = true,
+    /**
      * 请求引擎使用指定性别的音色："male" / "female" / null。
      *
      * 只在开启 SSML 时生效 —— 走 `<voice gender="male">` 这个标准标签。
@@ -77,6 +85,25 @@ object SsmlBuilder {
     fun build(utterance: Utterance, profile: VoiceProfile): String {
         var text: String = sanitize(utterance.text)
 
+        // 只要发了标签就必须包在 <speak> 里：
+        // 认标签的引擎要靠它才知道后面是 SSML 而不是普通文本。
+        // （<phoneme> 单独发出去有些引擎不认，会被当文字念出来。）
+        val wrap: Boolean = profile.useSsml || profile.usePhoneme
+
+        // 先把省略号/破折号换成停顿标签，**再**去掉末尾的句末标点。
+        // 顺序反过来的话，末尾的「……」会先被当标点去掉，停顿就没了。
+        if (wrap && profile.useBreaks) {
+            text = ELLIPSIS.replace(text, "<break time=\"420ms\"/>")
+            text = DASH.replace(text, "<break time=\"260ms\"/>")
+        }
+
+        // 去掉末尾的句末标点：引擎读到句末标点会给最后一个字套上句末语调，
+        // 汉字的声调轮廓被改动，听着就是「每句话结尾那个字声调很怪」。
+        // 必须在包 <speak> 之前做 —— 标点被包进去之后同样会触发句末语调。
+        if (profile.stripSentenceEnd) {
+            text = SentenceEnd.strip(text)
+        }
+
         // 多音字标记：要么改写成 <phoneme>，要么彻底删掉，绝不能把 [=chóng] 念出来
         text = if (profile.usePhoneme) {
             PhonemeAnnotator.toPhonemeMarkup(text)
@@ -84,11 +111,7 @@ object SsmlBuilder {
             PhonemeAnnotator.stripMarkers(text)
         }
 
-        if (profile.useSsml) {
-            if (profile.useBreaks) {
-                text = ELLIPSIS.replace(text, "<break time=\"420ms\"/>")
-                text = DASH.replace(text, "<break time=\"260ms\"/>")
-            }
+        if (wrap) {
             // 注意：这里**不**再输出 <prosody rate>。
             // 语速由播放层的 MediaPlayer.setPlaybackParams 承担（带音高保持、与引擎无关），
             // 再叠加 prosody 会变成双倍语速。

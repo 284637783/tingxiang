@@ -32,10 +32,26 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_USE_SSML, false)
         set(v) = prefs.edit().putBoolean(KEY_USE_SSML, v).apply()
 
-    /** 多音字纠偏（依赖引擎支持 <phoneme>，默认关闭） */
+    /**
+     * 多音字纠偏（依赖引擎支持 <phoneme>）。
+     *
+     * 默认**开**：只要引擎认 <phoneme>，纠偏就会自动生效；
+     * 引擎不认时这个开关不起作用（应用会按纯文本朗读）。
+     */
     var usePhoneme: Boolean
-        get() = prefs.getBoolean(KEY_USE_PHONEME, false)
+        get() = prefs.getBoolean(KEY_USE_PHONEME, true)
         set(v) = prefs.edit().putBoolean(KEY_USE_PHONEME, v).apply()
+
+    /**
+     * 句尾优化：去掉送给引擎的文本末尾的句末标点。
+     *
+     * 引擎读到句末标点会给最后一个字套上句末语调，汉字的声调轮廓被改动，
+     * 听着就是「每句话结尾那个字声调很怪」。
+     * 去掉之后该有的换气由段落停顿补上。
+     */
+    var stripSentenceEnd: Boolean
+        get() = prefs.getBoolean(KEY_STRIP_SENTENCE_END, true)
+        set(v) = prefs.edit().putBoolean(KEY_STRIP_SENTENCE_END, v).apply()
 
     /** 阿拉伯数字转中文读法 */
     var expandNumbers: Boolean
@@ -217,6 +233,31 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_PRESET, "neutral") ?: "neutral"
         set(v) = prefs.edit().putString(KEY_PRESET, v).apply()
 
+    /**
+     * 音量增强档位：0 = 关闭，1 = 标准，2 = 增强。
+     *
+     * TTS 引擎输出的是「讲话用的音量」（峰值一般只到 -10 ~ -20 dBFS），
+     * 而音乐是按满刻度做的。同一个系统音量下听，
+     * 听享就比别的音乐播放器小一大截（车机蓝牙上尤其明显）。
+     *
+     * 打开后，每一段合成音频都会被拉到人声播报的常规响度。
+     *
+     * 档位会进缓存键：改了档位必须重新合成，否则播的还是老电平的老音频。
+     */
+    var boostMode: Int
+        get() {
+            // v1.10.13 用的是开关（true/false），这里做一次迁移
+            if (!prefs.getBoolean(KEY_BOOST_LEVEL, true)) return 0
+            return prefs.getInt(KEY_BOOST_MODE, 1)
+        }
+        set(v) {
+            val mode = v.coerceIn(0, 2)
+            prefs.edit()
+                .putInt(KEY_BOOST_MODE, mode)
+                .putBoolean(KEY_BOOST_LEVEL, mode > 0)
+                .apply()
+        }
+
     // ------------------------------------------------------------ 阅读模式
 
     /** 正文字号（sp） */
@@ -251,6 +292,7 @@ class SettingsStore(context: Context) {
         private const val KEY_VOLUME = "volume"
         private const val KEY_USE_SSML = "use_ssml"
         private const val KEY_USE_PHONEME = "use_phoneme"
+        private const val KEY_STRIP_SENTENCE_END = "strip_sentence_end"
         private const val KEY_EXPAND_NUMBERS = "expand_numbers"
         private const val KEY_POLYPHONE = "correct_polyphone"
         private const val KEY_SKIP_ANNOT = "skip_annotations"
@@ -268,6 +310,8 @@ class SettingsStore(context: Context) {
         private const val KEY_PLAYBACK_PITCH = "playback_pitch"
         private const val KEY_AUTO_LYRICS = "auto_lyrics"
         private const val KEY_PRESET = "preset_id"
+        private const val KEY_BOOST_LEVEL = "boost_level"
+        private const val KEY_BOOST_MODE = "boost_mode"
         private const val KEY_READER_FONT = "reader_font"
         private const val KEY_READER_SPACING = "reader_spacing"
         private const val KEY_READER_THEME = "reader_theme"

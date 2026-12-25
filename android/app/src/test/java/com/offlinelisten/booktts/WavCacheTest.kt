@@ -109,6 +109,19 @@ class WavCacheTest {
         assertEquals2(a, cache.keyOf("文本", "voice", 1.0f, 1.0f, false, false))
     }
 
+    @Test
+    fun `电平档位不同应产生不同键`() {
+        val cache = WavCache(tempDir())
+        // 这一条很关键：电平处理变了，缓存必须分开，
+        // 否则改了档位还在播老电平的老音频（v1.10.13 就是栽在这儿）。
+        val off = cache.keyOf("文本", "voice", 1.0f, 1.0f, false, false, "L2-off")
+        val normal = cache.keyOf("文本", "voice", 1.0f, 1.0f, false, false, "L2-normal")
+        val strong = cache.keyOf("文本", "voice", 1.0f, 1.0f, false, false, "L2-strong")
+        assertTrue("关闭与标准应产生不同键", off != normal)
+        assertTrue("标准与增强应产生不同键", normal != strong)
+        assertEquals2(normal, cache.keyOf("文本", "voice", 1.0f, 1.0f, false, false, "L2-normal"))
+    }
+
     private fun assertEquals2(a: String, b: String) {
         assertTrue("同样的参数应产生同样的键", a == b)
     }

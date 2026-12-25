@@ -272,7 +272,36 @@ class LibraryStore(context: Context) {
                 b.copy(
                     lastReadChapter = chapterIndex,
                     lastReadChar = charProgress,
-                    finished = finished || b.finished
+                    finished = BookProgress.mergeFinished(b.finished, finished)
+                )
+            } else {
+                b
+            }
+        }
+        if (changed) {
+            _books.value = next
+            save()
+        }
+    }
+
+    /**
+     * 清掉「已读完」标记，并把进度归零。
+     *
+     * [updateProgress] 里「已读完」是**只加不减**的 ——
+     * 正常推进进度时不该把「读完」抹掉。但「读完重读」这条路正好要反着来：
+     * 用户已经点播放了，书架上那个「已读完」就该消失，
+     * 不然进度条还是满的，看着像没生效。
+     */
+    fun clearFinished(bookId: String) {
+        val target = BookProgress.restartedProgress()
+        var changed = false
+        val next = _books.value.map { b ->
+            if (b.id == bookId) {
+                changed = true
+                b.copy(
+                    lastReadChapter = target.chapterIndex,
+                    lastReadChar = target.charProgress,
+                    finished = target.finished
                 )
             } else {
                 b

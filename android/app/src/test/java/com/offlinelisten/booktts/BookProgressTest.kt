@@ -154,4 +154,32 @@ class BookProgressTest {
     fun `扩展函数对没读过的书返回零`() {
         assertEquals(0, book(totalChars = 5_000).readPercent())
     }
+
+    // ------------------------------------------------------------ 已读完标记
+
+    @Test
+    fun `推进进度不会抹掉已读完标记`() {
+        // 正常往下读的时候，「读完」只加不减 —— 抹掉的话书架状态会来回跳
+        assertEquals(true, BookProgress.mergeFinished(current = true, reachedEnd = false))
+    }
+
+    @Test
+    fun `读到头了会打上已读完标记`() {
+        assertEquals(true, BookProgress.mergeFinished(current = false, reachedEnd = true))
+    }
+
+    @Test
+    fun `没读完也不会打上标记`() {
+        assertEquals(false, BookProgress.mergeFinished(current = false, reachedEnd = false))
+    }
+
+    @Test
+    fun `读完重读后进度归零且清掉已读完标记`() {
+        // 用户已经点播放了，书架上那个「已读完」必须消失，
+        // 不然进度条还是满的，看着像没生效
+        val s = BookProgress.restartedProgress()
+        assertEquals(0, s.chapterIndex)
+        assertEquals(0, s.charProgress)
+        assertEquals(false, s.finished)
+    }
 }

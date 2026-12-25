@@ -11,8 +11,8 @@ android {
         applicationId = "com.offlinelisten.booktts"
         minSdk = 26
         targetSdk = 34
-        versionCode = 38
-        versionName = "1.10.10"
+        versionCode = 43
+        versionName = "1.10.15"
 
         ndk {
             // 只保留 ARM 架构。神经语音的原生库每个架构都要 20MB 以上，

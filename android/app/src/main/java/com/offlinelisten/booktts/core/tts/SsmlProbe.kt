@@ -1,5 +1,7 @@
 package com.offlinelisten.booktts.core.tts
 
+import com.offlinelisten.booktts.core.text.PinyinIpa
+
 /**
  * 引擎对 SSML 标签的支持程度。
  *
@@ -34,46 +36,107 @@ enum class SsmlSupport {
 /**
  * 探测引擎认不认 SSML。
  *
- * 做法：合成一段**我们真的会发出去的**标签文本，看音频有多长。
+ * ## 做法：对比式探测
  *
- * - 引擎认标签 → 只念出中间那个「一」，大约 0.3 秒；
- * - 引擎不认 → 它会把「speak 小于」「voice gender equals male」
- *   「phoneme alphabet equals ipa」「break time equals 10 milliseconds」
- *   一股脑念出来，少说四五秒。
+ * 先合成一段**纯文本**量出这个引擎的基准速度，再合成一段**内容完全相同、
+ * 只是多了标签**的文本，比较两者的时长比。
  *
- * 两者的差距足够大，用一个固定阈值就能稳稳分开。
+ *  - 引擎认标签 → 两段几乎一样长，比值接近 1；
+ *  - 引擎不认 → 它会把「phoneme alphabet equals ipa」这类标签内容念出来，
+ *    比值一下子变成好几倍。
+ *
+ * ## 为什么不能只看绝对时长
+ *
+ * 早期版本用的是固定阈值（1.5 秒）。但**引擎冷启动第一次合成本来就慢**，
+ * 慢引擎很可能超过这个阈值，于是被误判成「不支持」。
+ * 误判的后果很实际：多音字纠偏从此再也不会生效（那需要 `<phoneme>` 标签），
+ * 用户听到的永远是引擎自己猜的读音 —— 「重」「行」「长」这类字就会读错。
+ *
+ * 改成对比式之后，引擎慢多少，带标签的那段也跟着慢多少，**比值不变**，
+ * 判定就准了。
  */
 object SsmlProbe {
 
     /**
-     * 探测用的文本。
+     * 基准文本：只念一个「重」。
      *
-     * 故意把我们**真正会用到**的四种标签都放进去：
-     * 只要有一种不被认，这次探测就会判成「不支持」，
-     * 应用就干脆一个标签都不发 —— 宁可少用几个功能，也不能让引擎念标签。
+     * 用「重」是因为它是多音字 —— 应用算出来要读 **chóng**，
+     * 正好能用同一个字去试 `<phoneme>` 到底管不管用。
+     * 音素串就用应用真正会下发的那个（`PinyinIpa.toIpa("chóng")`），
+     * **测的就是将来真发出去的东西**。
      */
-    const val PROBE_TEXT: String =
-        "<speak><voice gender=\"male\">" +
-            "<phoneme alphabet=\"ipa\" ph=\"yi\">一</phoneme>" +
-            "<break time=\"10ms\"/>" +
-            "</voice></speak>"
+    const val PLAIN_TEXT: String = "重"
 
     /**
-     * 音频超过这个时长（毫秒）就说明引擎把标签念出来了。
+     * 核心标签：`<speak>` + `<phoneme>`。
      *
-     * 认标签时这段音频大约 0.3~0.6 秒；不认时至少四五秒。
-     * 1.5 秒卡在中间，两边都留了足够的余量。
+     * 这两个是**多音字纠偏**的命脉：只有 `<phoneme>` 能指定读音，
+     * 而 `<phoneme>` 又必须放在 `<speak>` 里才稳妥。
+     *
+     * 音素串故意用**真正的 IPA**（而不是 "yi" 这种简单串）：
+     * 万一引擎把 `ph` 当普通文字念出来，
+     * 「t͡ʂʰʊŋ˧˥」念出来明显比一个「重」长得多，
+     * 这样才能被时长比判定为「不支持」。
+     * 用简单串就可能量不出来（念成 "why" 也就半秒）。
      */
-    const val MAX_SUPPORTED_MS: Long = 1500L
+    val CORE_TEXT: String = buildString {
+        // 兜底：万一拼音转 IPA 出不来（不该发生），至少别发一个空的 ph
+        val ipa: String = PinyinIpa.toIpa("chóng").ifEmpty { "t͡ʂʰʊŋ" }
+        append("<speak><phoneme alphabet=\"ipa\" ph=\"")
+        append(ipa)
+        append("\">")
+        append(PLAIN_TEXT)
+        append("</phoneme></speak>")
+    }
 
     /**
-     * 根据探测音频的时长给出结论。
+     * 附加标签：`<voice gender>` + `<break>`。
      *
-     * @param durationMs 探测音频的时长；null 表示测不出来
+     * 这两个是锦上添花（换男声 / 插入停顿）。
+     * 有的引擎认 `<phoneme>` 却不认 `<voice gender>`（Google 的 TTS 就是这种），
+     * 所以**分开探测**：不能因为 `<voice gender>` 不被认，就把 `<phoneme>` 一起关掉。
      */
-    fun verdict(durationMs: Long?): SsmlSupport = when {
-        durationMs == null -> SsmlSupport.UNKNOWN
-        durationMs <= MAX_SUPPORTED_MS -> SsmlSupport.YES
-        else -> SsmlSupport.NO
+    val EXTRA_TEXT: String =
+        "<speak><voice gender=\"male\">" + PLAIN_TEXT + "<break time=\"10ms\"/></voice></speak>"
+
+    /**
+     * 判定阈值：带标签的音频不超过纯文本的多少倍，就算「标签被解析了」。
+     *
+     * 认标签时两段几乎一样长（比值 ≈ 1）；
+     * 不认时标签内容被念出来，至少多出好几秒（比值 ≥ 5）。
+     * 2.0 卡在中间，两边都留了足够余量。
+     */
+    const val MAX_RATIO: Double = 2.0
+
+    /**
+     * 绝对容差（毫秒）：多出来不到这么多，也算标签被解析了。
+     *
+     * 引擎把标签念出来至少要多三四秒（光是「phoneme alphabet equals ipa」
+     * 就有一秒多），几百毫秒的差别只是合成抖动。
+     */
+    const val TOLERANCE_MS: Long = 600L
+
+    /**
+     * 根据两次合成的时长给出结论。
+     *
+     * @param taggedMs 带标签那次的时长；null 表示测不出来
+     * @param plainMs 纯文本那次的时长；null 表示测不出来
+     */
+    fun verdict(taggedMs: Long?, plainMs: Long?): SsmlSupport {
+        if (taggedMs == null || plainMs == null) {
+            return SsmlSupport.UNKNOWN
+        }
+        if (plainMs <= 0L) {
+            return SsmlSupport.UNKNOWN
+        }
+        // 只多了一点 → 标签被解析了
+        if (taggedMs - plainMs <= TOLERANCE_MS) {
+            return SsmlSupport.YES
+        }
+        // 比值在阈值以内 → 标签被解析了（慢引擎靠这条才不会被误判）
+        if (taggedMs.toDouble() <= plainMs * MAX_RATIO) {
+            return SsmlSupport.YES
+        }
+        return SsmlSupport.NO
     }
 }

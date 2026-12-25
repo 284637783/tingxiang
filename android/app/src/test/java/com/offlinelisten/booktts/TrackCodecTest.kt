@@ -101,4 +101,27 @@ class TrackCodecTest {
         val existing = listOf(item(1, "第一首"))
         assertEquals(existing, MusicLibrary.mergeByUri(existing, emptyList()))
     }
+
+    // ------------------------------------------------------------ 分享进来的音频
+
+    @Test
+    fun `外部音频并进曲库后能知道它在第几个`() {
+        val existing = listOf(item(1, "第一首"), item(2, "第二首"))
+        val shared = item(-99, "分享来的歌", uri = "file:///data/x/shared_1.mp3")
+        val r = MusicLibrary.mergeExternal(existing, shared)
+        assertEquals(3, r.library.size)
+        assertEquals(2, r.index)
+        assertEquals("分享来的歌", r.library[r.index].title)
+    }
+
+    @Test
+    fun `曲库里已经有了就用原来那一首`() {
+        // 又分享了一次同一个文件：不该出现两条，也不该把标题改回去
+        val existing = listOf(item(-99, "第一首", uri = "file:///data/x/shared_1.mp3"))
+        val again = item(-99, "文件名改的", uri = "file:///data/x/shared_1.mp3")
+        val r = MusicLibrary.mergeExternal(existing, again)
+        assertEquals(1, r.library.size)
+        assertEquals(0, r.index)
+        assertEquals("第一首", r.library[0].title)
+    }
 }
