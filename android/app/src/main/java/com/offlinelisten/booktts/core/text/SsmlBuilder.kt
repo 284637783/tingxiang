@@ -130,18 +130,25 @@ object SsmlBuilder {
     }
 
     /**
-     * 逐句的语速/音调微调。
+     * 这一句的语速/音调/音量。
+     *
+     * **完全按用户设的来**，不再做逐句微调。
+     *
+     * 以前标题句会慢 6%（`titleRate`）、对话句的音调会亮 3%（`dialoguePitch`）。
+     * 那个微调看着不起眼，但有两个坏处：
+     *
+     *  1. 用户把语速调成 1.5 之后它就跟着回来了 —— 同一本书里「标题比正文慢一点」，
+     *     听着就是「**速度不稳定**」（用户实测反馈）；
+     *  2. 微调会让播放参数偏离 1.0，播放器被迫走时间拉伸通道，电平掉一截
+     *     （车机蓝牙上尤其明显，v1.10.13 修过一轮）。
+     *
+     * 「播音风格」预设的风格仍然保留 —— 切换预设时它会把倍率写进设置
+     * （见 `PlayerController.setPreset`）。
      */
     fun adjust(utterance: Utterance, profile: VoiceProfile): SpeechAdjust {
         var speed: Float = profile.speed
         var volume: Float = profile.volume
         var pitch: Float = profile.pitch
-        if (utterance.kind == UtteranceKind.TITLE) {
-            speed = profile.speed * profile.titleRate
-            pitch = profile.pitch * 0.98f
-        } else if (utterance.kind == UtteranceKind.DIALOGUE) {
-            pitch = profile.pitch * (1 + profile.dialoguePitch)
-        }
         speed = clamp(speed, 0.5f, 2.0f)
         volume = clamp(volume, 0.0f, 1.0f)
         pitch = clamp(pitch, 0.5f, 2.0f)

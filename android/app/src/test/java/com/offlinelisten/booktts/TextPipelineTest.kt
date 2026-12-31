@@ -334,10 +334,17 @@ class TextPipelineTest {
     }
 
     @Test
-    fun `标题按titleRate降速`() {
-        val u = Utterance("第二章", UtteranceKind.TITLE, 700)
-        val adjust = SsmlBuilder.adjust(u, VoiceProfile(speed = 1.5f, titleRate = 0.94f))
-        assertTrue("标题应比正文慢，实际 ${adjust.speed}", adjust.speed < 1.5f)
+    fun `语速完全按用户设定不再逐句微调`() {
+        // 以前标题句会慢 6%、对话句音调会亮 3%。
+        // 用户把语速调成 1.5 之后那个微调就跟着回来 ——
+        // 同一本书里「标题比正文慢一点」，听着就是「速度不稳定」。
+        val title = Utterance("第二章", UtteranceKind.TITLE, 700)
+        val adj = SsmlBuilder.adjust(title, VoiceProfile(speed = 1.5f, titleRate = 0.94f))
+        assertEquals("标题的语速应与用户设定一致，实际 ${adj.speed}", 1.5f, adj.speed, 0.0001f)
+
+        val body = Utterance("正文", UtteranceKind.BODY, 100)
+        val adj2 = SsmlBuilder.adjust(body, VoiceProfile(speed = 1.5f))
+        assertEquals("正文的语速应与用户设定一致，实际 ${adj2.speed}", 1.5f, adj2.speed, 0.0001f)
     }
 
     @Test
@@ -349,15 +356,14 @@ class TextPipelineTest {
     }
 
     @Test
-    fun `逐句语速与音调微调`() {
+    fun `音调也不逐句微调`() {
         val title = Utterance("第二章", UtteranceKind.TITLE, 700)
-        val adj = SsmlBuilder.adjust(title, VoiceProfile(speed = 1.0f, pitch = 1.0f))
-        assertTrue("标题应减速", adj.speed < 1.0f)
-        assertTrue("标题应微降音调", adj.pitch < 1.0f)
+        val adj = SsmlBuilder.adjust(title, VoiceProfile(speed = 1.0f, pitch = 1.2f))
+        assertEquals("标题的音调应与用户设定一致，实际 ${adj.pitch}", 1.2f, adj.pitch, 0.0001f)
 
         val dialogue = Utterance("“你好。”", UtteranceKind.DIALOGUE, 100)
-        val adj2 = SsmlBuilder.adjust(dialogue, VoiceProfile(speed = 1.0f, pitch = 1.0f))
-        assertTrue("对话应提亮音调", adj2.pitch > 1.0f)
+        val adj2 = SsmlBuilder.adjust(dialogue, VoiceProfile(speed = 1.0f, pitch = 1.2f))
+        assertEquals("对话的音调应与用户设定一致，实际 ${adj2.pitch}", 1.2f, adj2.pitch, 0.0001f)
     }
 
     @Test

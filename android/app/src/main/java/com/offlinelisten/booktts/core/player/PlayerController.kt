@@ -308,6 +308,14 @@ class PlayerController(private val context: Context) {
      */
     private var focusSuspended = false
 
+    /** 焦点被收走时，播放器停在了第几毫秒（回来时从这儿接着放） */
+    @Volatile
+    private var focusSuspendedPosMs = 0
+
+    /** 焦点被收走时，播放器是不是正在播（决定能不能直接续播） */
+    @Volatile
+    private var focusSuspendedWasPlaying = false
+
     /**
      * 失去音频焦点的时刻（毫秒）。
      *
@@ -1435,6 +1443,10 @@ class PlayerController(private val context: Context) {
         }
         val speedBefore = playbackSpeedSupported
         val pitchBefore = playbackPitchSupported
+        // 用户主动改了参数 → 允许重新探一次播放层的能力
+        // （之前探出来的结论可能只对旧倍率有效）。
+        if (speedChanged) speedProbed = false
+        if (pitchChanged) pitchProbed = false
         applyPlaybackParams(mp, currentUtterance())
         if ((speedBefore && !playbackSpeedSupported) || (pitchBefore && !playbackPitchSupported)) {
             // 播放层不支持：退回引擎参数，得重新合成当前段
@@ -1860,12 +1872,30 @@ class PlayerController(private val context: Context) {
     @Volatile
     private var playbackParamsApplied = false
 
+    /**
+     * 播放层**变速**的能力已经探过一次。
+     *
+     * 以前是每段都重新判断，而判断依据（回读 `playbackParams`）在不同 ROM 上并不稳定 ——
+     * 同一台机器有时回读 1.5、有时回读 1.25。
+     * 中途翻转的代价很大：合成倍率变了 → 缓存键变了 → 已预合成的那批文件全部作废，
+     * 每句都要重新合成；当前这一段还会被放弃重来一次。
+     * 听感就是「速度忽快忽慢、句子之间有停顿」。
+     *
+     * 所以：**第一次判完就定下来**，整本书用同一个机制。
+     * 只有用户主动改语速/音调时才会重新探一次。
+     */
+    @Volatile
+    private var speedProbed = false
+
+    /** 播放层**变调**的能力已经探过一次（同 [speedProbed]） */
+    @Volatile
+    private var pitchProbed = false
+
     /** 播放参数「等于 1.0」的判定容差 */
-    private val neutralEpsilon = 0.005f
+    private val neutralEpsilon = PlaybackRate.NEUTRAL_EPSILON
 
     /** 这个倍率是不是「基本等于 1.0」 */
-    private fun isNeutralRate(v: Float): Boolean =
-        kotlin.math.abs(v - 1.0f) <= neutralEpsilon
+    private fun isNeutralRate(v: Float): Boolean = PlaybackRate.isNeutral(v)
 
     /** 标题的减速比例（标题比正文稍慢） */
     private val titleRate = 0.94f
@@ -1873,12 +1903,20 @@ class PlayerController(private val context: Context) {
     /** 按当前参数算出这一条该怎么合成 */
     private fun planFor(u: Utterance, prof: VoiceProfile): SpeechPlan {
         val text = SsmlBuilder.build(u, prof)
-        val adjust = SsmlBuilder.adjust(u, prof)
+        // 语速与音调只有一个真源：[PlaybackRate]。
+        //
         // 播放期变速/变调可用时，合成固定按 1.0 倍率、1.0 音调生成 ——
         // 语速与音调都交给播放层。这样缓存与语速、音调都无关，
         // 改任何一个都不用重新合成，立刻就能听到。
-        val engineRate = if (playbackSpeedSupported) 1.0f else adjust.speed
-        val enginePitch = if (playbackPitchSupported) 1.0f else adjust.pitch
+        // 播放层不支持时，文件按目标倍率合成，播放层按 1.0 放。
+        val engineRate = PlaybackRate.engineRate(
+            playbackSpeedSupported,
+            PlaybackRate.effectiveSpeed(prof.speed)
+        )
+        val enginePitch = PlaybackRate.enginePitch(
+            playbackPitchSupported,
+            PlaybackRate.effectivePitch(prof.pitch)
+        )
         val key = cache.keyOf(
             text,
             tts.voiceId,
@@ -1968,18 +2006,32 @@ class PlayerController(private val context: Context) {
             speaking = false
             currentSynthId = null
             _state.value = _state.value.copy(preparing = false)
-            fallbackSpeak(plan.text, plan.speed, plan.pitch)
+            fallbackSpeak(plan.text)
             return
         }
         currentSynthId = synthIdByIndex[utteranceIndex]
         prefetchAhead()
     }
 
-    private fun fallbackSpeak(text: String, rate: Float, pitch: Float) {
+    private fun fallbackSpeak(text: String) {
+        // 语速与音调用**用户设的那个倍率**。
+        //
+        // 以前这里传的是 `plan.speed` —— 那是「合成到文件」用的倍率，
+        // 而播放层能变速时它恒等于 1.0（因为变速是播放层做的）。
+        // 于是这条兜底路径永远按 1.0 念：
+        // 文件播放那句 1.5×、引擎直读那句 1.0×，同一本书里速度忽快忽慢。
+        //
+        // 这条路没有播放器参与，语速只能由引擎给 ——
+        // 引擎认不认 `setSpeechRate` 看它的实现，但至少现在**问对了**。
+        val rate = PlaybackRate.directSpeakRate(PlaybackRate.effectiveSpeed(_state.value.speed))
+        val pitch = PlaybackRate.directSpeakPitch(PlaybackRate.effectivePitch(_state.value.pitch))
         // 引擎直读这条路，音频是**引擎自己播**的：
         // 用什么音量通道、电平多高，都由引擎决定，应用改不了（只能靠引擎属性提示）。
-        // 记一条日志，排障时能一眼看出「这段根本没走文件播放」。
-        PlaybackEventLog.log("播放", "引擎直读（合成到文件失败）：这段的电平由引擎决定，应用无法调整")
+        // 记一条日志，排障时能一眼看出「这段根本没走文件播放」，以及它实际按几倍速念的。
+        PlaybackEventLog.log(
+            "播放",
+            "引擎直读（合成到文件失败）：这段的电平由引擎决定，应用无法调整；语速 ${rate}×"
+        )
         // speak() 用的是 QUEUE_FLUSH，会把引擎队列里预合成的任务一起冲掉。
         // 这些任务不会再回调，所以记录必须清掉，否则下次会以为「还在合成」而干等。
         synthJobs.clear()
@@ -2001,7 +2053,12 @@ class PlayerController(private val context: Context) {
 
     private var pendingSpeakId: String? = null
 
-    private fun startPlayback(file: File, u: Utterance?) {
+    /**
+     * 起播一段音频。
+     *
+     * @param resumeFromMs 从第几毫秒开始放（自愈恢复时用；0 = 从头放）
+     */
+    private fun startPlayback(file: File, u: Utterance?, resumeFromMs: Int = 0) {
         try {
             val mp = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
             mp.reset()
@@ -2047,11 +2104,15 @@ class PlayerController(private val context: Context) {
                     return@setOnPreparedListener
                 }
                 // 暂停后按播放：从暂停的地方接着来，而不是把整段从头重读。
+                // 自愈恢复时的续播位置（resumeFromMs）优先 —— 它更准。
                 // （seekTo 要在 prepare 完成之后、start 之前做）
-                val seekTo = ResumePoint.resumeOffsetMs(
-                    resumePositionMs,
-                    resumeUtteranceIndex,
-                    utteranceIndex
+                val seekTo = maxOf(
+                    ResumePoint.resumeOffsetMs(
+                        resumePositionMs,
+                        resumeUtteranceIndex,
+                        utteranceIndex
+                    ),
+                    resumeFromMs
                 )
                 if (seekTo > 0) {
                     try {
@@ -2099,15 +2160,32 @@ class PlayerController(private val context: Context) {
      * 是同一类问题：`TextToSpeech.setPitch` / `setSpeechRate` 都属于
      * 引擎的全局设置，相当一部分 ROM 引擎压根不认（华为的引擎就是如此）。
      * 放到播放层就与引擎无关，改一下立刻生效，缓存也不用跟着变。
+     *
+     * ## 关键：能力**只探一次**
+     *
+     * 以前是每段都重新判断，而判断的依据（回读 `playbackParams`）在不同 ROM 上
+     * 并不稳定 —— 同一台机器有时回读 1.5、有时回读 1.25。
+     * 一旦中途翻转：
+     *
+     *  - 合成倍率从 1.0 变成目标倍率 → **缓存键变了** → 已经预合成好的那批文件
+     *    全部作废，每一句都要重新合成 → 听着就是「一段一段、有停顿」；
+     *  - 当前这一段还会被放弃重来一次（见 `setOnPreparedListener`）→ 一次明显的中断。
+     *
+     * 所以现在**第一次判完就定下来**，整本书用同一个机制。
+     * 只有用户主动改语速/音调时才会重新探一次。
      */
     private fun applyPlaybackParams(mp: MediaPlayer, u: Utterance?) {
-        val params = PlaybackParams()
-        val wantSpeed = playbackSpeedFor(u)
-        val wantPitch = playbackPitchFor(u)
-        val speedNeeded = !isNeutralRate(wantSpeed)
-        val pitchNeeded = !isNeutralRate(wantPitch)
-        if (!speedNeeded && !pitchNeeded && !playbackParamsApplied) {
-            // 速度、音调都是 1.0，而且从来没有设过参数 ——
+        val wantSpeed = playbackSpeedFor()
+        val wantPitch = playbackPitchFor()
+        val speedNeeded = !PlaybackRate.isNeutral(wantSpeed)
+        val pitchNeeded = !PlaybackRate.isNeutral(wantPitch)
+        // 播放层这一项能不能用：
+        // 播放层不支持的那一项由**引擎**承载（文件按目标倍率合成，播放层按 1.0 放），
+        // 所以那种情况下播放层一个参数都不该设 —— 设了等于把倍率又改回 1.0。
+        val speedOk = playbackSpeedSupported && speedNeeded
+        val pitchOk = playbackPitchSupported && pitchNeeded
+        if (!speedOk && !pitchOk && !playbackParamsApplied) {
+            // 速度、音调都是 1.0（或播放层根本用不上），而且从来没有设过参数 ——
             // **什么都不设**，让音频走平台原生的播放路径。
             //
             // 以前这里是无论如何都要 `mp.playbackParams = params` 一把，
@@ -2115,82 +2193,90 @@ class PlayerController(private val context: Context) {
             // 电平跟着掉一截 —— 表现就是「车机蓝牙上听享比别的播放器小很多」。
             return
         }
-        if (playbackSpeedSupported) {
+        val params = PlaybackParams()
+        if (speedOk) {
             try {
                 params.setSpeed(wantSpeed)
             } catch (e: Throwable) {
                 playbackSpeedSupported = false
+                speedProbed = true
             }
         }
-        if (playbackPitchSupported) {
+        if (pitchOk) {
             try {
                 params.setPitch(wantPitch)
             } catch (e: Throwable) {
                 playbackPitchSupported = false
+                pitchProbed = true
             }
         }
         try {
             mp.playbackParams = params
-            playbackParamsApplied = speedNeeded || pitchNeeded
+            playbackParamsApplied = speedOk || pitchOk
         } catch (e: Throwable) {
             playbackSpeedSupported = false
             playbackPitchSupported = false
+            speedProbed = true
+            pitchProbed = true
+            playbackParamsApplied = false
             return
         }
-        if (playbackSpeedSupported) {
+        if (speedOk) {
+            PlaybackEventLog.log("语速", "这一段按 ${wantSpeed}× 播放（播放层变速，音高保持）")
+        }
+        // 回读核对：**只判一次**，判完就定下来（见上面的说明）。
+        if (!speedProbed && playbackSpeedSupported && speedNeeded) {
             val got: Float = try {
                 mp.playbackParams.speed
             } catch (e: Throwable) {
-                wantSpeed
+                0f
             }
-            if (got <= 0f || kotlin.math.abs(got - wantSpeed) > 0.01f) {
+            if (got <= 0f || kotlin.math.abs(got - wantSpeed) > PlaybackRate.VERIFY_TOLERANCE) {
                 playbackSpeedSupported = false
+                PlaybackEventLog.log(
+                    "语速",
+                    "这台机器的播放层给不了 ${wantSpeed}×（回读 ${got}×），改用引擎语速"
+                )
             }
+            speedProbed = true
         }
-        if (playbackPitchSupported) {
+        if (!pitchProbed && playbackPitchSupported && pitchNeeded) {
             val got: Float = try {
                 mp.playbackParams.pitch
             } catch (e: Throwable) {
-                wantPitch
+                0f
             }
-            if (got <= 0f || kotlin.math.abs(got - wantPitch) > 0.01f) {
+            if (got <= 0f || kotlin.math.abs(got - wantPitch) > PlaybackRate.VERIFY_TOLERANCE) {
                 playbackPitchSupported = false
+                PlaybackEventLog.log(
+                    "语速",
+                    "这台机器的播放层给不了 ${wantPitch}× 音调（回读 ${got}×），改用引擎音调"
+                )
             }
+            pitchProbed = true
         }
-    }
-
-    /** 当前这条应该用多少倍速播放（标题稍慢一点） */
-    private fun playbackSpeedFor(u: Utterance?): Float {
-        val base = _state.value.speed.coerceIn(0.25f, 4.0f)
-        // 用户没动过语速（1.0）时不做「标题稍慢」的微调。
-        //
-        // 那点微调看着不起眼，但会让播放参数偏离 1.0，播放器被迫走时间拉伸通道，
-        // 电平会跟着掉一截 —— 车机蓝牙上尤其明显。
-        // 播放层不支持变速时，引擎那边（[SsmlBuilder.adjust]）照样会做这个微调。
-        if (isNeutralRate(base)) return 1.0f
-        return if (u != null && u.kind == UtteranceKind.TITLE) base * titleRate else base
     }
 
     /**
-     * 当前这条应该用多少倍音调播放。
+     * 当前这一句该用多少倍速播放。
      *
-     * 标题略低、对话略亮 —— 与 [SsmlBuilder.adjust] 的规则保持一致，
-     * 只是把这份计算从「合成时」搬到了「播放时」。
+     * 只有一个真源：[PlaybackRate.effectiveSpeed] ——
+     * 与「合成时的引擎语速」「引擎直读兜底那条路的语速」完全一致。
      *
-     * 和语速一样：用户没动过音调（1.0）时不去做这些微调，
-     * 否则每一句都会偏离 1.0，播放器就一直在时间拉伸通道里跑，电平打折。
+     * 以前这里还会给标题句乘 0.94（标题略慢）、给对话句的音调乘 1.03。
+     * 那个微调看着不起眼，但有两个坏处：
+     *  1. 用户把语速调成 1.5 之后它就回来了 —— 同一本书里「标题比正文慢一点」，
+     *     听着又变成「速度不稳定」（用户实测反馈）；
+     *  2. 微调让播放参数偏离 1.0，播放器被迫走时间拉伸通道，电平掉一截
+     *     （车机蓝牙上尤其明显，v1.10.13 修过一轮）。
+     *
+     * 所以现在**一个字都不多不少**：用户设几倍就是几倍。
+     * 「播音风格」预设的风格仍然在 —— 切换预设时它会把倍率写进设置。
      */
-    private fun playbackPitchFor(u: Utterance?): Float {
-        val base = _state.value.pitch.coerceIn(0.5f, 2.0f)
-        if (isNeutralRate(base)) return 1.0f
-        val factor = when {
-            u == null -> 1.0f
-            u.kind == UtteranceKind.TITLE -> 0.98f
-            u.kind == UtteranceKind.DIALOGUE -> 1.03f
-            else -> 1.0f
-        }
-        return (base * factor).coerceIn(0.5f, 2.0f)
-    }
+    private fun playbackSpeedFor(): Float = PlaybackRate.effectiveSpeed(_state.value.speed)
+
+    /** 当前这一句该用多少倍音调播放（同 [playbackSpeedFor]） */
+    private fun playbackPitchFor(): Float = PlaybackRate.effectivePitch(_state.value.pitch)
 
     /** 当前正在朗读的那一条 */
     private fun currentUtterance(): Utterance? = utterances.getOrNull(utteranceIndex)
@@ -2216,7 +2302,13 @@ class PlayerController(private val context: Context) {
         )
         saveProgress(false)
         if (!_state.value.playing) return
-        val pause = (u?.pauseAfterMs ?: 0).toLong()
+        // 换气停顿是**墙钟时间**。语速加快后正文变短、停顿不变，
+        // 相对节奏就断了 —— 听着「一顿一顿的」。
+        // 按 1/倍率 缩放，节奏才和原来一样。
+        val pause = PlaybackRate.scalePause(
+            (u?.pauseAfterMs ?: 0).toLong(),
+            PlaybackRate.effectiveSpeed(_state.value.speed)
+        )
         main.postDelayed({ pump() }, pause)
     }
 
@@ -2278,7 +2370,7 @@ class PlayerController(private val context: Context) {
             // 忽略
         }
         // 换一条路：直接让引擎朗读这一句
-        fallbackSpeak(plan.text, plan.speed, plan.pitch)
+        fallbackSpeak(plan.text)
     }
 
     private fun onEngineDone(id: String) {
@@ -2310,7 +2402,7 @@ class PlayerController(private val context: Context) {
                     } else {
                         speaking = false
                         _state.value = _state.value.copy(preparing = false)
-                        fallbackSpeak(plan.text, plan.speed, plan.pitch)
+                        fallbackSpeak(plan.text)
                     }
                     return@post
                 }
@@ -2319,7 +2411,7 @@ class PlayerController(private val context: Context) {
                 } else {
                     speaking = false
                     _state.value = _state.value.copy(preparing = false)
-                    fallbackSpeak(plan.text, plan.speed, plan.pitch)
+                    fallbackSpeak(plan.text)
                 }
                 prefetchAhead()
             } else if (id.startsWith("spk_")) {
@@ -2353,7 +2445,7 @@ class PlayerController(private val context: Context) {
                 val u = utterances.getOrNull(job.index)
                 if (u != null) {
                     val plan = planFor(u, profile())
-                    fallbackSpeak(plan.text, plan.speed, plan.pitch)
+                    fallbackSpeak(plan.text)
                 } else {
                     skipCurrent()
                 }
@@ -2508,6 +2600,19 @@ class PlayerController(private val context: Context) {
         val justStopped = lastObservedPlaying && !alive
         lastObservedPlaying = alive
 
+        // 直读（引擎自己念）这条路没有播放器参与，语速由引擎决定 ——
+        // 同一句话，1.0× 念要 45 秒，1.5× 只要 30 秒。
+        // 阈值不跟着语速走，慢放的时候正常的长句会被误判成卡死 → 一遍遍重来，
+        // 听着就是「莫名其妙暂停」。
+        val directStallBase = if (tts.synthesisIsSlow) {
+            PlaybackWatchdog.DIRECT_SPEAK_STALL_MS_SLOW
+        } else {
+            PlaybackWatchdog.DIRECT_SPEAK_STALL_MS
+        }
+        val directStallMs = (directStallBase * PlaybackRate.directSpeakTimeoutScale(
+            PlaybackRate.effectiveSpeed(_state.value.speed)
+        )).toLong()
+
         val verdict = PlaybackWatchdog.judge(
             playing = true,
             speaking = speaking,
@@ -2525,11 +2630,7 @@ class PlayerController(private val context: Context) {
             } else {
                 PlaybackWatchdog.SYNTH_STALL_MS
             },
-            directSpeakStallMs = if (tts.synthesisIsSlow) {
-                PlaybackWatchdog.DIRECT_SPEAK_STALL_MS_SLOW
-            } else {
-                PlaybackWatchdog.DIRECT_SPEAK_STALL_MS
-            }
+            directSpeakStallMs = directStallMs
         )
         when (verdict.action) {
             PlaybackWatchdog.Action.NONE -> Unit
@@ -2621,14 +2722,21 @@ class PlayerController(private val context: Context) {
         val prof = profile()
         val plan = planFor(u, prof)
         lastProgressAt = System.currentTimeMillis()
+        // 播放器停在哪儿？—— 重新起播时**从那儿接着放**，
+        // 而不是把这一句从句首重念一遍（听着就是「莫名其妙暂停 + 重头再来」）。
+        val pos = try {
+            mediaPlayer?.currentPosition ?: 0
+        } catch (e: Throwable) {
+            0
+        }
         if (cache.has(plan.key)) {
             speaking = true
             currentSynthId = null
             pendingSpeakId = null
-            startPlayback(plan.file, u)
+            startPlayback(plan.file, u, pos)
         } else {
             speaking = false
-            fallbackSpeak(plan.text, plan.speed, plan.pitch)
+            fallbackSpeak(plan.text)
         }
     }
 
@@ -2859,6 +2967,14 @@ class PlayerController(private val context: Context) {
      */
     private fun suspendForFocus() {
         focusSuspended = true
+        // 记下暂停时播到哪儿了 —— 焦点回来时**从这儿接着放**，
+        // 而不是把这一句从句首重念一遍（听着就是「莫名其妙暂停 + 重头再来」）。
+        focusSuspendedPosMs = try {
+            mediaPlayer?.currentPosition ?: 0
+        } catch (e: Throwable) {
+            0
+        }
+        focusSuspendedWasPlaying = focusSuspendedPosMs > 0
         speaking = false
         currentSynthId = null
         pendingSpeakId = null
@@ -2877,6 +2993,23 @@ class PlayerController(private val context: Context) {
         focusSuspended = false
         if (!_state.value.playing) return
         lastProgressAt = System.currentTimeMillis()
+        val pos = focusSuspendedPosMs
+        val wasPlaying = focusSuspendedWasPlaying
+        focusSuspendedPosMs = 0
+        focusSuspendedWasPlaying = false
+        // 播放器还停在这一段的中间 → 直接接着放。
+        // 以前一律走 pump()，等于从句首重念 —— 每被抢一次焦点就重听一遍。
+        if (wasPlaying && pos > 0) {
+            try {
+                mediaPlayer?.start()
+                speaking = true
+                lastObservedPlaying = true
+                PlaybackEventLog.log("焦点", "音频焦点回来，从 ${pos}ms 处续播")
+                return
+            } catch (e: Throwable) {
+                // 播放器不在可续播的状态 → 落回 pump()
+            }
+        }
         main.post { pump() }
     }
 
